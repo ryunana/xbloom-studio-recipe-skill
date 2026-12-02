@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import math
 import struct
 from dataclasses import dataclass
 
@@ -103,9 +104,21 @@ DEFAULT_CUP = 2
 PATTERN_WIRE = {"center": 0, "centered": 0, "circular": 1, "ring": 1, "spiral": 2}
 PATTERN_NAMES = {0: "center", 1: "circular", 2: "spiral"}
 
-# 温度：配方里存的是"线上域"，20 = RT，98 = BP，中间 40-95 是真实摄氏度。
+# 温度：配方里存的是"线上域"，20 = RT，40-95 是真实摄氏度，98 = BP（21-39 与 96-97 非机器可设档位）。
 ROOM_TEMP_C = 20
+MIN_NUMERIC_TEMP_C = 40
+MAX_NUMERIC_TEMP_C = 95
 BOILING_POINT_C = 98
+
+
+def valid_wire_temperature(temp: float) -> bool:
+    if (type(temp) not in (int, float) or isinstance(temp, bool)
+            or not math.isfinite(temp) or int(temp) != temp):
+        return False
+    t = int(temp)
+    return (t == ROOM_TEMP_C
+            or MIN_NUMERIC_TEMP_C <= t <= MAX_NUMERIC_TEMP_C
+            or t == BOILING_POINT_C)
 
 
 class ProtoError(ValueError):
@@ -171,13 +184,17 @@ def encode_blob(pours, grinder_size: int, dose: int, rpm: int) -> bytes:
     volumes, ratio = consistent_volumes([p.volume for p in pours], dose)
     out = bytearray()
     for index, pour in enumerate(pours):
-        if not ROOM_TEMP_C <= int(pour.temperature) <= BOILING_POINT_C:
+        if not valid_wire_temperature(pour.temperature):
             raise ProtoError(
-                f"第 {index + 1} 段温度 {pour.temperature} 超出 {ROOM_TEMP_C}-{BOILING_POINT_C}"
-                f"（{ROOM_TEMP_C}=RT，{BOILING_POINT_C}=BP，中间是真实摄氏度）")
-        if not 3.0 - 1e-9 <= pour.flow_rate <= 3.5 + 1e-9:
+                f"第 {index + 1} 段温度 {pour.temperature} 超出机器支持范围"
+                f"（仅支持 {ROOM_TEMP_C}=RT、{MIN_NUMERIC_TEMP_C}-{MAX_NUMERIC_TEMP_C}℃ 或 {BOILING_POINT_C}=BP）")
+        if (type(pour.flow_rate) not in (int, float) or isinstance(pour.flow_rate, bool)
+                or not math.isfinite(pour.flow_rate)
+                or not 3.0 - 1e-9 <= pour.flow_rate <= 3.5 + 1e-9):
             raise ProtoError(f"第 {index + 1} 段流速 {pour.flow_rate} 超出 3.0-3.5")
-        if not 0 <= pour.pause <= 59:
+        if (type(pour.pause) not in (int, float) or isinstance(pour.pause, bool)
+                or not math.isfinite(pour.pause) or int(pour.pause) != pour.pause
+                or not 0 <= int(pour.pause) <= 59):
             raise ProtoError(f"第 {index + 1} 段驻留 {pour.pause}s 超出 0-59")
         vibration = (1 if pour.vib_before else 0) | (2 if pour.vib_after else 0)
         volume = volumes[index]

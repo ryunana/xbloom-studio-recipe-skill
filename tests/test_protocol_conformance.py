@@ -116,6 +116,16 @@ class BlobTests(unittest.TestCase):
         self.assertIn("recipe 8004", off[-2][0])
         self.assertIn("recipe 8001", on[-2][0])
 
+    def test_iced_flash_brew_passes_grind_gate(self):
+        """15g 粉 + 150ml 机内热水（急冷冰手冲）：ratio_byte=100，严格通过固件一致性闸门。"""
+        blob = proto.encode_blob(pours(45, 55, 50, temperature=94), grinder_size=48, dose=15, rpm=110)
+        parsed = parse_blob(blob)
+        self.assertEqual(parsed["grinder"], 48)
+        self.assertEqual(parsed["ratio"], 100)
+        total = sum(step["volume"] for pour in parsed["pours"] for step in pour["volumes"])
+        self.assertEqual(total, 150)
+        self.assertEqual(int(proto._f32(proto._f32(parsed["ratio"] / 10) * 15)), total)
+
 
 class PatternTemperatureTests(unittest.TestCase):
     def test_pattern_wire_bytes(self):
@@ -130,17 +140,19 @@ class PatternTemperatureTests(unittest.TestCase):
         self.assertEqual(circles[3], 1)
 
     def test_temperature_sentinels(self):
-        proto.encode_blob(pours(80, 80, 80, temperature=20), 50, 15, 90)   # RT
-        proto.encode_blob(pours(80, 80, 80, temperature=98), 50, 15, 90)   # BP
-        for bad in (19, 99, 100):
+        for valid in (20, 40, 95, 98):
+            with self.subTest(temp=valid):
+                proto.encode_blob(pours(80, 80, 80, temperature=valid), 50, 15, 90)
+        for bad in (19, 21, 39, 96, 97, 99, 100, True, 92.5,
+                    float("nan"), float("inf"), float("-inf")):
             with self.subTest(temp=bad), self.assertRaises(proto.ProtoError):
                 proto.encode_blob(pours(80, 80, 80, temperature=bad), 50, 15, 90)
 
     def test_flow_and_pause_bounds(self):
-        for bad in (2.9, 3.6, 7.0):
+        for bad in (2.9, 3.6, 7.0, True, float("nan"), float("inf")):
             with self.subTest(flow=bad), self.assertRaises(proto.ProtoError):
                 proto.encode_blob(pours(80, 80, 80, flow=bad), 50, 15, 90)
-        for bad in (-1, 60, 300):
+        for bad in (-1, 60, 300, True, 10.5, float("nan"), float("inf")):
             with self.subTest(pause=bad), self.assertRaises(proto.ProtoError):
                 proto.encode_blob(pours(80, 80, 80, pause=bad), 50, 15, 90)
 

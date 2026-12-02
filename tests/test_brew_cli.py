@@ -185,6 +185,7 @@ class BrewerTests(unittest.TestCase):
         code, text = self._run(["brew", "--recipe", str(self._write(v60_payload())), "--start"])
         self.assertEqual(code, 1)
         self.assertIn("--experimental-ok", text)
+        self.assertIn("设置注水半径", text)
         self.assertIn("issues/new", text)
         self.assertNotIn("bleak", sys.modules)
 
@@ -428,3 +429,189 @@ class MappedCodesTests(unittest.TestCase):
     def test_mapped_codes_have_names(self):
         for code in (9010, 9011, 40515, 40516, 40517):
             self.assertIn(code, brew.CODE_NAMES)
+
+
+class IcedBrewCliTests(unittest.TestCase):
+    """急冷冰手冲：干跑、体检清单、冲完话术与出杯记录均识别 iceGrams，不再说"烫"。#23"""
+
+    def _iced_payload(self):
+        return {
+            "cupType": "xdripper",
+            "doseGrams": 15,
+            "iceGrams": 75,
+            "recipe": {
+                "grinderSize": 48,
+                "rpm": 110,
+                "grandWater": 150,
+                "pours": [
+                    {"volume": 45, "temperature": 95, "flowRate": 3.0, "pattern": 2,
+                     "pausing": 20, "vibBefore": False, "vibAfter": True},
+                    {"volume": 55, "temperature": 94, "flowRate": 3.5, "pattern": 2,
+                     "pausing": 10, "vibBefore": False, "vibAfter": False},
+                    {"volume": 50, "temperature": 94, "flowRate": 3.5, "pattern": 1,
+                     "pausing": 0, "vibBefore": False, "vibAfter": False},
+                ],
+            },
+        }
+
+    def test_dry_run_displays_hot_water_plus_ice_and_combined_weight(self):
+        import tempfile
+        payload = self._iced_payload()
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "iced.json"
+            path.write_text(json.dumps(payload))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = brew.main(["brew", "--recipe", str(path)])
+        text = out.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("150 毫升热水 + 杯里预放 75 克冰", text)
+        self.assertIn("预计杯里冰水合计约 220 克", text)
+        self.assertNotIn("231", text)
+
+    def test_checklist_includes_ice_for_iced_and_keeps_plain_for_hot(self):
+        iced_text = brew.format_checklist(self._iced_payload())
+        self.assertIn("75 克冰块", iced_text)
+        self.assertIn("350 毫升", iced_text)
+        hot_text = brew.format_checklist(json.loads(EXAMPLE.read_text()))
+        self.assertNotIn("冰块", hot_text)
+
+    def test_run_log_includes_ice_weight_only_for_iced(self):
+        import tempfile
+
+        class FakeSession:
+            info = {"serial": "TESTSERIAL", "firmware": "V0", "mode": "Pro"}
+            initial_mode = "Pro"
+
+        with tempfile.TemporaryDirectory() as temp:
+            os.environ["XBLOOM_RUNS_DIR"] = temp
+            self.addCleanup(os.environ.pop, "XBLOOM_RUNS_DIR", None)
+            with contextlib.redirect_stdout(io.StringIO()):
+                brew.write_run_log(self._iced_payload(), "completed", 3, 130.0, FakeSession())
+            iced_record = json.loads(next(Path(temp).glob("*.json")).read_text())
+        self.assertEqual(iced_record["expected_cup_g"], 220)
+        self.assertEqual(iced_record["ice_grams"], 75)
+
+    def test_completed_iced_brew_narration_never_says_hot(self):
+        import asyncio
+        import tempfile
+        import types
+        from unittest.mock import AsyncMock, patch
+
+        payload = self._iced_payload()
+
+        class FakeClient:
+            async def write_gatt_char(self, *_a, **_kw):
+                return None
+
+            async def disconnect(self):
+                return None
+
+        class FakeSession:
+            info = {"serial": "TEST", "firmware": "V12", "mode": "Pro"}
+            initial_mode = "Pro"
+            timeline = brew.Timeline()
+
+            def __init__(self):
+                self.events = asyncio.Queue()
+                for code in (40510, 40510, 40510, 40512):
+                    self.events.put_nowait({"code": code})
+
+            async def wait_for(self, code, timeout=3, allow_refusal=False):
+                return {"code": code, "status": "ack"}
+
+        with tempfile.TemporaryDirectory() as temp:
+            os.environ["XBLOOM_RUNS_DIR"] = temp
+            self.addCleanup(os.environ.pop, "XBLOOM_RUNS_DIR", None)
+            path = Path(temp) / "iced.json"
+            path.write_text(json.dumps(payload))
+            args = types.SimpleNamespace(
+                recipe=str(path), load=False, start=True, timeout=10.0,
+                note=None, verbose=False, experimental_ok=False, force=True,
+                address=None, name=None, scan_timeout=1.0,
+            )
+            out = io.StringIO()
+            with patch.object(brew, "require_linked",
+                              AsyncMock(return_value=(FakeClient(), FakeSession()))), \
+                 patch.object(brew, "FRAME_GAP", 0.0), \
+                 patch.object(brew, "SETTLE_AFTER_SESSION", 0.0), \
+                 patch("asyncio.sleep", AsyncMock(return_value=None)), \
+                 contextlib.redirect_stdout(out):
+                code = asyncio.run(brew.run_brew(args))
+        narration = out.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("220 克", narration)
+        self.assertIn("冰镇锁住了香气", narration)
+        self.assertNotIn("先别急着喝，烫", narration)
+
+    def test_three_pour_completed_no_signal_says_three_not_four(self):
+        """3 段配方走 40511（无 40512）时，动态播报"3 段都注完了"，不再硬编码说"四段"。"""
+        import asyncio
+        import tempfile
+        import types
+        from unittest.mock import AsyncMock, patch
+
+        payload = self._iced_payload()
+
+        class FakeClient:
+            async def write_gatt_char(self, *_a, **_kw):
+                return None
+
+            async def disconnect(self):
+                return None
+
+        class FakeSession:
+            info = {"serial": "TEST", "firmware": "V12.0D.400", "mode": "Pro"}
+            initial_mode = "Pro"
+            timeline = brew.Timeline()
+
+            def __init__(self):
+                self.events = asyncio.Queue()
+                for code in (40510, 40510, 40510, 40511):
+                    self.events.put_nowait({"code": code})
+
+            async def wait_for(self, code, timeout=3, allow_refusal=False):
+                if code == brew.EVENT_DONE:
+                    return None
+                return {"code": code, "status": "ack"}
+
+        with tempfile.TemporaryDirectory() as temp:
+            os.environ["XBLOOM_RUNS_DIR"] = temp
+            self.addCleanup(os.environ.pop, "XBLOOM_RUNS_DIR", None)
+            path = Path(temp) / "iced.json"
+            path.write_text(json.dumps(payload))
+            args = types.SimpleNamespace(
+                recipe=str(path), load=False, start=True, timeout=10.0,
+                note=None, verbose=False, experimental_ok=False, force=True,
+                address=None, name=None, scan_timeout=1.0,
+            )
+            out = io.StringIO()
+            with patch.object(brew, "require_linked",
+                              AsyncMock(return_value=(FakeClient(), FakeSession()))), \
+                 patch.object(brew, "FRAME_GAP", 0.0), \
+                 patch.object(brew, "SETTLE_AFTER_SESSION", 0.0), \
+                 patch("asyncio.sleep", AsyncMock(return_value=None)), \
+                 contextlib.redirect_stdout(out):
+                code = asyncio.run(brew.run_brew(args))
+        narration = out.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("3 段都注完了", narration)
+        self.assertNotIn("四段都注完了", narration)
+
+    def test_save_slots_preview_warns_about_ice_and_preview_error_stays_offline(self):
+        import tempfile
+        import recipe_preview
+        payload = self._iced_payload()
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "iced.json"
+            path.write_text(json.dumps(payload))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = brew.main(["save-slots", "--recipe", str(path)])
+        self.assertEqual(code, 0)
+        self.assertIn("预设里不存冰量提示", out.getvalue())
+        self.assertIn("75 克冰块", out.getvalue())
+
+        msg = brew.human_failure(recipe_preview.PreviewError("热水量与预放冰重合计不能超过 500"))
+        self.assertIn("这份配方有一项参数不对", msg)
+        self.assertNotIn("机器屏幕", msg)

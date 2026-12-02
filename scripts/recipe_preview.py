@@ -81,9 +81,20 @@ def number(value, lo, hi, label, integer=False, tenth=False):
                            + ("，且为 0.1 的整数倍" if tenth else ""))
 
 
+def ice_grams(payload) -> int:
+    """急冷冰手冲预置在下壶里的冰块克数；热冲返回 0。"""
+    if not isinstance(payload, dict) or "iceGrams" not in payload:
+        return 0
+    value = payload["iceGrams"]
+    if type(value) is not int:
+        raise PreviewError("iceGrams 必须是 20..250 之间的整数")
+    return value
+
+
 def validate(payload):
     """Studio 约束与协议编码约束的交集。不做任何静默夹取或四舍五入。"""
-    optional = ("brewer",) if isinstance(payload, dict) and "brewer" in payload else ()
+    optional = tuple(k for k in ("brewer", "iceGrams")
+                     if isinstance(payload, dict) and k in payload)
     keys = ("cupType", "doseGrams", "recipe") + optional
     exact_keys(payload, keys, "payload")
     if payload["cupType"] not in ("xdripper", "other"):
@@ -96,6 +107,10 @@ def validate(payload):
     if type(recipe["rpm"]) is not int or recipe["rpm"] not in (60, 70, 80, 90, 100, 110, 120):
         raise PreviewError("rpm 只能是 60/70/80/90/100/110/120")
     number(recipe["grandWater"], 40, 500, "grandWater", integer=True)
+    if "iceGrams" in payload:
+        number(payload["iceGrams"], 20, 250, "iceGrams", integer=True)
+        if recipe["grandWater"] + payload["iceGrams"] > 500:
+            raise PreviewError("热水量（grandWater）与预放冰重（iceGrams）合计不能超过 500，防止杯子溢出")
     pours = recipe["pours"]
     if not isinstance(pours, list) or not 3 <= len(pours) <= 5:
         raise PreviewError("pours 必须包含 3..5 段")
@@ -105,6 +120,11 @@ def validate(payload):
                           "vibBefore", "vibAfter"), label)
         number(pour["volume"], 1, 300, f"{label}.volume", integer=True)
         number(pour["temperature"], 60, 98, f"{label}.temperature", integer=True)
+        if pour["temperature"] in (96, 97):
+            raise PreviewError(
+                f"{label}.temperature 不能是 {pour['temperature']}："
+                "机器普通温度上限是 95℃，沸水档请用 98"
+            )
         number(pour["flowRate"], 3.0, 3.5, f"{label}.flowRate", tenth=True)
         number(pour["pattern"], 0, 2, f"{label}.pattern", integer=True)
         number(pour["pausing"], 0, 59, f"{label}.pausing", integer=True)
@@ -138,15 +158,21 @@ def digest(payload):
 
 
 def preview(payload):
-    return {
+    water = payload["recipe"]["grandWater"]
+    ice = ice_grams(payload)
+    out = {
         "mode": "offline_preview",
         "recipe_sha256": digest(payload),
-        "ratio": round(payload["recipe"]["grandWater"] / payload["doseGrams"], 3),
+        "ratio": round(water / payload["doseGrams"], 3),
         "payload": payload,
         "brewer": brewer_of(payload),
         "pattern_mapping": {"0": "center", "1": "circular", "2": "spiral"},
         "note": "doseGrams 是准备说明，不是蓝牙剂量指令。未接触任何硬件。",
     }
+    if ice:
+        out["ice_grams"] = ice
+        out["total_ratio"] = round((water + ice) / payload["doseGrams"], 3)
+    return out
 
 
 def main(argv=None):
