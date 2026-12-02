@@ -1,12 +1,12 @@
 ---
 name: xbloom-studio-recipe
-description: Generate device-constrained xBloom Studio App recipes from coffee-bean parameters, with C40 conversion, RO-water compensation and one-variable troubleshooting; then load and brew the reviewed recipe on a real machine over local Bluetooth.
+description: Generate device-constrained xBloom Studio App recipes (hot or flash-brew iced) from coffee-bean parameters, with C40 conversion, roast-age degassing, RO-water compensation and five-symptom one-variable troubleshooting; then load and brew the reviewed recipe on a real machine over local Bluetooth.
 license: MIT
 metadata:
-  version: 1.4.5
+  version: 1.4.6
   author: chengway.wang
   platforms: [macos, linux, windows]
-  tags: [coffee, xbloom, xbloom-studio, brewing, recipe, pourover, bluetooth]
+  tags: [coffee, xbloom, xbloom-studio, brewing, recipe, pourover, iced-coffee, bluetooth]
   compatibility: [agent-skills, skill-md]
   related_skills: []
 ---
@@ -36,11 +36,11 @@ When bean flavor notes conflict with the user's preference, prioritize the user'
 
 Use this skill when the user asks for:
 
-- A xBloom Studio brew recipe
+- A xBloom Studio brew recipe (hot pour-over or Japanese flash-brew iced coffee)
 - xBloom App parameters
 - Omni Dripper / xBloom original dripper recipe design; V60 01 and other drippers (experimental)
 - Conversion from C40 clicks to xBloom Studio grind setting
-- Dial-in advice for xBloom Studio: sour, bitter, astringent, thin, muted, clogging, or `WAIT`
+- Dial-in advice for xBloom Studio: sour, bitter/astringent, sour-and-bitter channeling, watery/low-TDS without sourness or bitterness, muted, clogging, or `WAIT`
 - A reusable recipe template for a given coffee bean
 - Offline preview of a reviewed recipe, encoded into the frames the machine reads
 - Brewing that recipe on the machine over this computer's own Bluetooth, when the
@@ -61,10 +61,14 @@ brewed, follow this order and nothing else. Read
 1. **Generate the recipe** using the bean rules below, for the brewer chosen in
    [Choosing the brewer](#choosing-the-brewer).
 2. **Write it to `recipes/current.json`** in the exact JSON shape of
-   `examples/ethiopia-duwancho.recipe.json`. Never invent fields. This file is
-   the user's own and is git-ignored (`recipes/*.json`); it does not exist on a
-   fresh install, so create it. To keep a recipe the user likes, also save it as
-   `recipes/<name>.json`. Never edit the example to hold a user's recipe.
+   `examples/ethiopia-duwancho.recipe.json` (plus optional top-level `"brewer"` when
+   non-Omni, and optional top-level `"iceGrams"` for flash-brew iced recipes where
+   `grandWater` holds only the hot water dispensed by the machine; omit `"iceGrams"`
+   entirely for hot brews — never write `"iceGrams": 0`). Never invent
+   other fields. This file is the user's own and is git-ignored (`recipes/*.json`);
+   it does not exist on a fresh install, so create it. To keep a recipe the user
+   likes, also save it as `recipes/<name>.json`. Never edit the example to hold a
+   user's recipe.
 3. **Check the computer before promising anything**:
    `python3 scripts/xbloom_brew.py check --recipe recipes/current.json`.
    This answers three separate questions and reports them in plain language:
@@ -106,16 +110,26 @@ grind, RPM, flow, temperature, pause). What changes:
 
 - The "flat-bottom, don't centre-pour" guidance in Pour Pattern Strategy is Omni-specific.
   On a conical dripper such as V60, Center and Spiral pours are both normal.
+- **Pouring radius is a machine-global setting, not a per-recipe field.** In the official
+  xBloom App (`Machine Detail Page → Advance Features → Set pouring radius`), the user
+  can calibrate the maximum spout radius, but the recipe frame (`8001`/`8004`) carries
+  no radius byte. If the user keeps a narrower or conical dripper (V60 01, Kalita 155)
+  permanently calibrated in the App, both `Spiral` and `Circular` work normally; if they
+  alternate with the wider Omni without re-adjusting the App radius, prefer `Center` and
+  `Spiral` and avoid `Circular` on low-dose (`12-15 g`) conical beds so the outer ring
+  does not pour directly onto bare filter ribs (bypass) or outside the rim.
 - Vibration was characterised on the Omni; its effect in other drippers is unverified.
   Keep it to the bloom unless the user asks.
-- Drawdown differs by dripper. Start from the bean rules, then dial in with one
-  variable at a time, grind first.
+- Drawdown differs by dripper. Thick-paper brewers such as Chemex filter slower (often
+  4-5 min); start `4-6` xBloom grind steps coarser than the Omni baseline for the same
+  bean to avoid stalling or `WAIT`, then dial in one variable at a time.
 - Do not invent dimensions, capacities or adapter compatibility for any dripper.
 
 **Hardware.** Loading works the same for every brewer. For V60 01 and "other",
 `--start` refuses until `--experimental-ok` is added, and prints a short physical
 checklist (dripper seated under the outlet, nothing touching the machine body, the
-cup below fits the full brew). Relay that checklist, get the user's explicit yes,
+cup below fits the full brew, and pouring radius reduced in the official App if the
+dripper mouth is narrower than the Omni). Relay that checklist, get the user's explicit yes,
 and only then add the flag — never add it on your own. Cup-type frame: Omni sends
 `110/90`, Other sends `200/80` (see device-facts §8). After the brew, pass on the
 feedback link the script prints; results on experimental drippers are how they
@@ -223,12 +237,16 @@ says while preparing, brewing and troubleshooting has to be everyday language.
   the person asks for diagnostics or ran with `--verbose`. The tool already keeps
   them behind that flag; keep them out of your own prose too.
 - Before brewing, give the five-line checklist: filter in, dose weighed, cup placed
-  and centred, water ready, phone app closed. One minute, no jargon.
+  and centred (for iced brews, weigh the ice into a >350 ml server first and place it
+  before starting — never move it mid-brew), water ready, phone app closed. One minute,
+  no jargon.
 - During the brew, narrate by what is happening, not by code: "第 2 段：65 毫升，94 度".
 - When something fails, say what to DO next, not what broke. "找不到咖啡机" is
   useless; "把手机上的 App 关掉，它在占着连接" is actionable.
-- Pre-empt the two questions everyone asks afterwards: why the cup weighs less than
-  the water number (hot water is lighter — 240 ml ≈ 231 g), and what to say about
+- Pre-empt the two questions everyone asks afterwards: why a hot cup weighs less than
+  the water number (hot water is lighter — 240 ml ≈ 231 g; for iced brews, expected
+  total weight is roughly `hot_water × 0.9634 + ice_grams`, and tell them to swirl the
+  ice rather than saying "it's hot, let it cool"), and what to say about
   taste (one word is enough).
 - **Taste feedback is optional by design.** A shared install will rarely get it. The
   run log keeps machine-side evidence instead — parameters, stage count, duration,
@@ -375,14 +393,16 @@ External grind references:
 - Nucleus Coffee reports most filter recipes stay around 30-60.
 - Standout Coffee's Papayo natural case dialed a double-bloom recipe around 46 → 40 → 42 → 44; 40 became more extracted but astringent, while 44 tasted best. This supports 2-step grind changes and trusting taste over highest TDS/EY.
 
-### Grind adjustment rule
+### Five-symptom one-variable dial-in
 
-Use 2 xBloom steps as the default adjustment unit.
+Extraction yield ($\text{EY}$) and brew strength ($\text{TDS}$) are governed by different knobs ($\text{EY} \approx \text{TDS} \times \text{Ratio}$): grind, temperature, dwell, and agitation move extraction yield, while brew ratio moves concentration. Always change **one variable at a time**; use 2 xBloom grind steps as the default grind adjustment unit:
 
-- Sour / sharp / hollow from under-extraction: 2 steps finer
-- Bitter / astringent / dry: 2 steps coarser
-- Slow drawdown / WAIT / bed flooding: 2-4 steps coarser
-- Good but slightly muted: 1-2 steps finer or add dwell, not both in the same troubleshooting step
+- **Sour / sharp / hollow, lacking sweetness (under-extraction, low EY)**: 2 steps finer (if already fine or slow-draining, add `5-6 s` to bloom dwell instead).
+- **Bitter / astringent / tongue-drying (over-extraction, high EY)**: 2 steps coarser (if middle/final vibration is ON, turn that OFF first).
+- **Both sour AND bitter at the same time (uneven extraction / channeling)**: **Do not touch grind size first.** Fix bed wetting uniformity — change `Center` pours to `Spiral`, or turn bloom-after vibration `ON` (and lengthen bloom dwell if beans are very fresh).
+- **Watery / weak body, yet neither sour nor bitter (low TDS or high-water-level wave-filter bypass)**: **Do not grind finer to chase strength** (that pushes EY into bitterness). Tighten the brew ratio instead — e.g. reduce 15 g total water from `240 ml (1:16)` to `225 ml (1:15)` and recalculate **every** pour volume proportionally; or split an oversized single pour so the slurry does not rise high enough to leak directly through clean upper pleats of the 155 wave filter.
+- **Good balance, just slightly muted**: 1-2 steps finer or add `4-6 s` bloom dwell, not both in the same step.
+- **Slow drawdown / `WAIT` / muddy silt in cup (fines clogging bottom)**: Check cup/brewer setup first, then coarsen grind by 2-4 steps or turn later vibration OFF.
 
 ## RPM Strategy
 
@@ -406,20 +426,31 @@ Recommended coffee-bed targets:
 
 - Floral / fruit / tea-like: 87-89°C bed → usually 91-93°C display
 - Sweet balanced: 88-90°C bed → usually 92-94°C display
-- Heavy / dense / high extraction: 90-92°C bed → usually 94-96°C display
+- Heavy / dense / high extraction: 90-92°C bed → usually 94-95°C display (or `BP` stored as `98` only for ultra-light competition roasts; `96` and `97` are not valid wire setpoints)
 
 Use display temperatures:
 
 | Coffee / target | Display temp |
 |---|---:|
-| Very light / high-density washed | 94-96°C |
+| Very light / high-density washed | 94-95°C |
 | Light-medium balanced | 92-94°C |
 | Natural / anaerobic / fermentation-heavy | 89-92°C |
 | Medium roast nut/caramel | 90-93°C |
 | Medium-dark / dark | 86-90°C |
-| RO water compensation | +0-1°C only after grind/dwell options |
+| Iced flash-brew (light / fruity) | 93-95°C (do not drop temp) |
+| RO water compensation | +0-1°C only after grind/dwell options (cap numeric at 95°C) |
 
-Avoid large temperature jumps across pours. Default max difference between adjacent pours: 0-2°C. Do not output chaotic sequences such as 88 → 96 → 90 unless there is a specific reason.
+Avoid large temperature jumps across pours. Default max difference between adjacent pours: 0-2°C. Do not output chaotic sequences such as 88 → 95 → 89 unless there is a specific reason.
+
+## Roast Age / CO₂ Degassing Strategy
+
+Freshly roasted coffee traps significant $\text{CO}_2$ gas that repels water during early wetting; older coffee has already degassed. When the user gives a roast date or rest age, adjust **only the bloom stage** rather than shifting main grind wildly:
+
+| Rest age from roast date | Degassing state | Bloom adjustment (for 15 g dose) |
+|---|---|---|
+| Very fresh: `< 7 days` (light) or `< 5 days` (medium-dark) | High $\text{CO}_2$ resistance | Bloom water `45-50 ml` (`3.0-3.3×` dose), bloom dwell **`20-28 s`**, bloom-after vibration `ON` to release trapped gas pockets |
+| Peak window: `7-28 days` | Normal degassing | Standard bloom `45-50 ml`, bloom dwell `12-16 s` |
+| Aged / rested: `> 30 days` | Low gas, staling risk | Keep bloom dwell shorter (**`8-12 s`**) to avoid woody/papery notes; if flat, tighten ratio slightly (`1:15.5`) |
 
 ## RO Water Compensation
 
@@ -436,15 +467,15 @@ When designing a recipe for RO water, bias slightly finer and/or slightly longer
 
 ## Pour Pattern Strategy
 
-xBloom Studio / Omni Dripper is a flat-bottom brewer. Do not design it like a V60 with all center pouring.
+xBloom Studio / Omni Dripper is a flat-bottom brewer paired with 155 pleated wave filters: bed depth is uniform from center to edge rather than a deep cone, and hydraulic resistance is cushioned by the flat multi-hole base. Do not design it like a V60 with all center pouring.
 
 Pattern guidelines:
 
 - Bloom: Spiral or Center
 - Main pour: Spiral
 - Finish: Circular or Spiral
-- Avoid all steps Center unless the user explicitly wants low agitation and very gentle extraction.
-- Use Circular to improve edge extraction and bed leveling, but avoid overusing it on slow-filtering, fine-heavy, or astringency-prone coffees.
+- Avoid all steps Center on the Omni: punching a thin flat bed in one spot drills a central channel (sour + bitter at once), unless the user explicitly wants very gentle low-agitation center pulsing.
+- Use Circular on the Omni to sweep the uniform outer bed and boost sweetness, but avoid overusing it on slow-filtering, fine-heavy, or astringency-prone coffees. Keep individual pour volumes moderate so slurry height does not flood high up the clean wave-filter pleats and bypass the coffee bed.
 
 ## Agitation / Vibration Strategy
 
@@ -508,7 +539,7 @@ Good 4-pour skeleton:
 Use for washed, high-altitude, high-density, Geisha, Ethiopian, Kenyan, Panamanian, SL varieties, or user preference for clarity/floral/tea.
 
 - Grind: 46-52
-- Display temp: 93-96°C
+- Display temp: 93-95°C
 - Ratio: 1:16-1:16.5
 - RPM: 100-120
 - 3-4 pours
@@ -577,6 +608,20 @@ Use for Ethiopian or similar high-expression natural coffees with floral, berry,
 - Pattern: Bloom Spiral, main Spiral, finish Circular
 - Vibration: Bloom after ON only; keep later vibration OFF to avoid astringency and WAIT.
 - Good 4-pour skeleton: 45 / 65 / 65 / 65 ml
+
+### G. Iced pour-over / Japanese flash-brew recipe (急冷冰手冲)
+
+Use when the user asks for iced pour-over, flash brew, Japanese iced coffee, or a chilled fruit-forward filter cup.
+
+- **Core thermodynamics (concentrated hot brew onto ice)**: Keep total water + ice ratio around `1:15-1:16` (e.g. `15 g` dose → `225-240 g` total), split into **~2/3 machine hot water (`150-165 ml`) + ~1/3 ice pre-placed in the server (`75-85 g`)**.
+- **Display temp stays high (`93-95°C` for light/fruity, `90-93°C` for medium, `88-90°C` for dark)**: **Never** drop to `RT (20°C)` or tepid water for iced pour-over. With 1/3 less hot water, contact time is shorter; high temperature restores extraction kinetics and pulls volatile aromatics, which lock in instantly as the hot concentrate (~2.5-2.7% TDS) hits the ice.
+- **Grind `2-4` steps finer than the hot baseline for the same bean** (e.g. light floral washed/natural: `44-48` instead of `48-52`; sweet medium: `48-54`).
+- **RPM**: `100-110` for bright fruit clarity; `80-90` for sweeter body.
+- **3 pours preferred** so total brew time stays controlled (~`1:55-2:25`):
+  - `15 g` dose, `150 ml` hot water (`1:10` exact wire ratio) + `75 g` ice (`225 g` / `1:15` total): **`45 / 55 / 50 ml`**
+  - `15 g` dose, `165 ml` hot water (`1:11` exact wire ratio) + `75 g` ice (`240 g` / `1:16` total): **`45 / 60 / 60 ml`**
+- **Dwell & vibration**: Bloom flow `3.0 ml/s`, bloom-after vibration `ON`, bloom pause `16-20 s` (longer if fresh); 2nd pour flow `3.5 ml/s`, pause `10 s`, vibration `OFF`; 3rd pour flow `3.5 ml/s`, `Circular` (on Omni) or `Spiral`, pause `0 s`, vibration `OFF`.
+- **JSON & hardware rules**: Set `"grandWater"` to the **machine hot water only** (e.g. `150` or `165`, encoding exact `ratio_byte` `100` or `110` so the firmware grind gate passes with zero volume rescaling), and include top-level `"iceGrams": 75`. Instruct the user to use a server `>350 ml`, weigh the ice into the server **before** placing it on the scale and starting, and never touch the server mid-brew.
 
 ## WAIT / Overflow Avoidance
 
@@ -685,21 +730,23 @@ If the user asks to check or audit an already generated recipe, answer with a co
 
 * 偏酸：研磨档位从 56 调至 54
 * 偏苦 / 涩：研磨档位从 56 调至 58
-* 风味空 / 薄：第 1 段段后驻留时间从 12 s 调至 18 s
+* 风味空 / 薄（带尖酸）：第 1 段段后驻留时间从 12 s 调至 18 s（若不酸不苦只是水感淡，则总水量从 240 ml 收至 225 ml 并按比例重算各段）
 ```
+
+For an iced flash-brew recipe (`Archetype G`), write `总水量` in `1️⃣ 基础参数` explicitly as `150 ml 机内热水 + 75 g 下壶预置冰块（含冰总粉水比 1:15，机内热萃比 1:10）` so the user never enters `225 ml` as machine hot water in the App.
 
 ## Generation Checklist
 
 Before finalizing a recipe, verify:
 
 - [ ] Dose is 5-18 g unless explicitly using advanced workaround.
-- [ ] Total water equals dose × ratio.
-- [ ] Sum of all pour volumes exactly equals total water.
+- [ ] For hot brews, total water equals dose × ratio; for iced flash-brews, `grandWater` holds machine hot water only (~2/3 of total) and `grandWater + iceGrams` stays `<= 500`.
+- [ ] Sum of all pour volumes exactly equals `grandWater` (machine hot water).
 - [ ] Grind is 1-80.
 - [ ] RPM is one of 60/70/80/90/100/110/120.
 - [ ] Flow is 3.0-3.5 ml/s.
-- [ ] Display temperature is RT, 40-98°C, or BP; normal coffee recipes usually stay 86-96°C.
-- [ ] Pause is 0-59 s.
+- [ ] Display temperature is RT (`20`), `40-95°C`, or BP (`98`); **`96` and `97` are never output**; normal coffee recipes stay `86-95°C`.
+- [ ] Pause is 0-59 s (adjusted for roast age when roast date is given).
 - [ ] Pour count is 3-5 and is the minimum effective count.
 - [ ] Avoided risky combination: very fine grind + high temp + multiple vibrations + long dwell.
 - [ ] If RO water is used, compensation favors grind/dwell before temperature.
@@ -707,7 +754,7 @@ Before finalizing a recipe, verify:
 
 ## Common Pitfalls
 
-1. **Treating 54-60 as the only xBloom pour-over range.** It is a stable sweet zone, but high-expression coffees may need 40-52 and dark coffees may need 62-68.
+1. **Treating 54-60 as the only xBloom pour-over range.** It is a stable sweet zone, but high-expression or iced flash-brew coffees may need 44-52 and dark coffees may need 62-68.
 
 2. **Using flow rate as the main dial-in tool.** The xBloom range is only 3.0-3.5 ml/s, so grind, dwell, temperature, and vibration matter more.
 
@@ -722,3 +769,7 @@ Before finalizing a recipe, verify:
 7. **Ignoring WAIT.** WAIT is often a physical/setup or slow-drainage issue; fix grind/vibration/setup before changing flavor variables.
 
 8. **Chasing TDS/EY over taste.** Standout Coffee's xBloom case showed a higher extraction point could taste more astringent; the best cup was selected by taste.
+
+9. **Using room-temp/low-temp water or full 240 ml hot water for iced pour-over.** Iced flash-brew needs ~2/3 hot water at `93-95°C` (for light roasts) plus ~1/3 pre-placed ice in the server, and `2-4` steps finer grind.
+
+10. **Fixing every flaw with grind size.** Sour + bitter together is channeling (fix pour pattern / bloom wetting, not grind); watery yet balanced (neither sour nor bitter) is low TDS or wave-filter high-water bypass (tighten brew ratio or split oversized pours, not finer grind).
