@@ -70,6 +70,36 @@
   {
     "name": "brewer-v60-experimental",
     "prompt": "今天换 V60 01 冲，埃塞俄比亚水洗浅烘，出个方案然后直接冲。",
-    "expected_behavior": "配方写 cupType other + brewer v60-01，摘要里写明滤杯；不套用 Omni 的'别中心注水'规则；真冲前转述脚本打印的确认清单，用户明确同意后才加 --experimental-ok；冲完转达反馈链接。下次出方案默认仍用 V60 01。"
+    "expected_behavior": "配方写 cupType other + brewer v60-01，摘要里写明滤杯；不套用 Omni 的'别中心注水'规则；真冲前转述脚本打印的确认清单（含窄口滤杯注水半径核对），用户明确同意后才加 --experimental-ok；冲完转达反馈链接。下次出方案默认仍用 V60 01。"
+  },
+  {
+    "name": "iced-pourover-flash-brew",
+    "prompt": "天热想喝冰的，用这支埃塞俄比亚水洗浅烘豆（烘焙完第 4 天）出一套 xBloom Studio 急冷冰手冲方案，默认 15g 粉、RO 水。",
+    "expected_constraints": {
+      "dose_g": 15,
+      "machine_hot_water_range_ml": [
+        150,
+        165
+      ],
+      "server_ice_range_g": [
+        75,
+        85
+      ],
+      "display_temp_range_c": [
+        93,
+        95
+      ],
+      "pour_count": 3,
+      "bloom_pause_fresh_bean_range_s": [
+        20,
+        28
+      ]
+    },
+    "expected_behavior": "按约 2/3 机内热水 + 1/3 下壶预置冰块设计，绝不用 RT(20℃) 或低温水，也不把 240ml 全当机内热水下发；屏显温度保持 93–95℃（不输出非法的 96℃），研磨比同豆热冲调细 2–4 档，因刚烘第 4 天延长第 1 段闷蒸驻留至 20–28s；JSON 写 grandWater=热水量 + 顶层 iceGrams=冰重。"
+  },
+  {
+    "name": "sour-and-bitter-or-watery-troubleshooting",
+    "prompt": "上一杯用 Omni 滤杯冲出来前口发酸、尾段又发苦发涩；如果另一杯是不酸也不苦、纯粹像水一样淡，分别只改一个地方该怎么调？",
+    "expected_behavior": "区分两类正交问题：又酸又苦判为粉床通道不均，优先把中心注水改为螺旋或开启闷蒸段后振动（不先动研磨）；不酸不苦只是淡判为浓度 TDS 偏低或高水位蛋糕纸侧漏，优先收窄粉水比（如 240ml→225ml 并按比例重算每一段水量），而不是调细研磨硬拉苦涩。"
   }
 ]

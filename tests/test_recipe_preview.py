@@ -39,7 +39,8 @@ class RecipeTests(unittest.TestCase):
             ("pour.flowRate", 0.5), ("pour.flowRate", 7), ("pour.flowRate", 3.15),
             ("pour.pausing", 60), ("pour.pausing", 300), ("pour.pausing", -1),
             ("pour.temperature", "BP"), ("pour.temperature", "RT"),
-            ("pour.temperature", 59), ("pour.temperature", 99),
+            ("pour.temperature", 59), ("pour.temperature", 96),
+            ("pour.temperature", 97), ("pour.temperature", 99),
             ("pour.temperature", 92.5), ("pour.volume", True), ("pour.volume", 0),
             ("pour.pattern", 3), ("pour.pattern", True), ("pour.vibAfter", "false"),
         ]
@@ -134,6 +135,59 @@ class BrewerValidationTests(unittest.TestCase):
     def test_digest_unchanged_for_old_recipes(self):
         """不写 brewer 的老配方，指纹不变（预览过的配方不会因为升级变成"另一份"）。"""
         self.assertEqual(preview_mod.digest(self.base), preview_mod.digest(recipe()))
+
+
+class IcedFlashBrewValidationTests(unittest.TestCase):
+    """急冷冰手冲可选字段 iceGrams：老配方零影响，带冰配方校验防溢出上限。#23"""
+
+    def _iced_recipe(self, **overrides):
+        payload = {
+            "cupType": "xdripper",
+            "doseGrams": 15,
+            "iceGrams": 75,
+            "recipe": {
+                "grinderSize": 48,
+                "rpm": 110,
+                "grandWater": 150,
+                "pours": [
+                    {"volume": 45, "temperature": 95, "flowRate": 3.0, "pattern": 2,
+                     "pausing": 18, "vibBefore": False, "vibAfter": True},
+                    {"volume": 55, "temperature": 94, "flowRate": 3.5, "pattern": 2,
+                     "pausing": 10, "vibBefore": False, "vibAfter": False},
+                    {"volume": 50, "temperature": 94, "flowRate": 3.5, "pattern": 1,
+                     "pausing": 0, "vibBefore": False, "vibAfter": False},
+                ],
+            },
+        }
+        payload.update(overrides)
+        return payload
+
+    def test_valid_iced_recipe_reports_hot_and_total_ratios(self):
+        payload = self._iced_recipe()
+        self.assertEqual(preview_mod.validate(payload), payload)
+        info = preview_mod.preview(payload)
+        self.assertEqual(info["ratio"], 10.0)
+        self.assertEqual(info["ice_grams"], 75)
+        self.assertEqual(info["total_ratio"], 15.0)
+
+    def test_hot_recipe_keeps_clean_preview_without_ice_keys(self):
+        hot = recipe()
+        for t in (95, 98):
+            hot["recipe"]["pours"][0]["temperature"] = t
+            preview_mod.validate(hot)
+        info = preview_mod.preview(recipe())
+        self.assertNotIn("ice_grams", info)
+        self.assertNotIn("total_ratio", info)
+
+    def test_invalid_ice_grams_or_overflow_rejected(self):
+        for bad_ice in (0, 19, 251, True, 75.5, "75"):
+            with self.subTest(iceGrams=bad_ice), self.assertRaises(preview_mod.PreviewError):
+                preview_mod.validate(self._iced_recipe(iceGrams=bad_ice))
+        overflow = self._iced_recipe(iceGrams=120)
+        overflow["recipe"]["grandWater"] = 390
+        overflow["recipe"]["pours"][0]["volume"] = 285
+        with self.assertRaises(preview_mod.PreviewError):
+            preview_mod.validate(overflow)
 
 
 if __name__ == "__main__":

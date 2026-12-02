@@ -235,7 +235,9 @@ def human_failure(exc: Exception) -> str:
         return "机器没回应。多半是手机 App 还连着，或者机器正在做别的事。把 App 关掉，等十来秒再叫我。"
     if "没有回执" in text:
         return "机器不接受这份配方。停在配方界面时它就不接新配方——按一下机器上的返回，再试一次。"
-    if "必须" in text or "超出" in text or "pours" in text:
+    if (isinstance(exc, (recipe_preview.PreviewError, proto.ProtoError))
+            or type(exc).__name__ in ("PreviewError", "ProtoError")
+            or "必须" in text or "超出" in text or "pours" in text):
         return f"这份配方有一项参数不对：{text}"
     return f"出错了：{text}。先看一眼机器屏幕，把上面显示的告诉我。"
 
@@ -269,11 +271,19 @@ def runs_dir() -> Path:
     return folder
 
 
+def expected_cup_grams(payload: dict) -> int:
+    """预计最终杯内总液重（克）：93℃ 热水约 0.9634 g/ml，冰手冲再加上预置冰块克数。"""
+    water = payload["recipe"]["grandWater"]
+    ice = recipe_preview.ice_grams(payload)
+    return round(water * CUP_WEIGHT_FACTOR + ice)
+
+
 def write_run_log(payload, outcome, pours_seen, duration, session, note=None):
     """每次冲煮留一条记录。没有口感也能用：机器侧的数据本身就是证据。"""
     try:
         folder = runs_dir()
         brewer = recipe_preview.brewer_of(payload)
+        ice = recipe_preview.ice_grams(payload)
         record = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "outcome": outcome,
@@ -283,11 +293,13 @@ def write_run_log(payload, outcome, pours_seen, duration, session, note=None):
             "duration_s": round(duration, 1),
             "recipe": payload,
             "fingerprint": recipe_preview.digest(payload),
-            "expected_cup_g": round(payload["recipe"]["grandWater"] * CUP_WEIGHT_FACTOR),
+            "expected_cup_g": expected_cup_grams(payload),
             "machine": session.info or {},
             "mode_before": session.initial_mode,
             "taste_note": note,
         }
+        if ice:
+            record["ice_grams"] = ice
         timeline = getattr(session, "timeline", None)
         if timeline is not None and timeline.entries:
             record["timeline"] = timeline.entries
@@ -327,13 +339,22 @@ def build(payload: dict):
 def show_plan(plan, payload, verbose=False):
     pours = payload["recipe"]["pours"]
     water = payload["recipe"]["grandWater"]
-    say(f"{payload['doseGrams']:g} 克豆 / {water} 毫升水 / 研磨 {payload['recipe']['grinderSize']} / "
-        f"{len(pours)} 段")
+    ice = recipe_preview.ice_grams(payload)
+    if ice:
+        say(f"{payload['doseGrams']:g} 克豆 / {water} 毫升热水 + 杯里预放 {ice} 克冰 / "
+            f"研磨 {payload['recipe']['grinderSize']} / {len(pours)} 段")
+    else:
+        say(f"{payload['doseGrams']:g} 克豆 / {water} 毫升水 / 研磨 {payload['recipe']['grinderSize']} / "
+            f"{len(pours)} 段")
     brewer = recipe_preview.brewer_of(payload)
     say(f"  滤杯：{brewer['label']}")
     if brewer["experimental"]:
         say("  ⚠ 实验性：这个滤杯还没有在本项目里真机验证过")
-    say("  预计杯里约 %d 克（热水比冷水轻，这是正常的）" % round(water * CUP_WEIGHT_FACTOR))
+    if ice:
+        hot_g = round(water * CUP_WEIGHT_FACTOR)
+        say(f"  预计杯里冰水合计约 {expected_cup_grams(payload)} 克（约 {hot_g} 克热咖啡液 + {ice} 克冰）")
+    else:
+        say("  预计杯里约 %d 克（热水比冷水轻，这是正常的）" % expected_cup_grams(payload))
     if verbose:
         say(f"  配方指纹 {recipe_preview.digest(payload)}")
         for label, packet in plan:
@@ -506,6 +527,7 @@ async def run_brew(args):
         say("  1. 滤杯稳稳坐在机器上，出水口对着滤杯中间")
         say("  2. 滤杯和下面的杯子都没有碰到机身")
         say("  3. 下面的杯子放得下整杯咖啡，滤杯底部离杯口有空隙")
+        say("  4. 如果这个滤杯口比原装更窄，已在手机 App「高级功能 → 设置注水半径」调小过绕圈范围（防止浇出杯外）")
         say("都确认了，加 --experimental-ok 再来一次。冲完不管成没成，欢迎反馈：")
         say(f"  {recipe_preview.FEEDBACK_URL}")
         return 1
@@ -614,7 +636,7 @@ async def run_brew(args):
                     outcome = "completed"
                     break
                 if pours_seen >= len(pours_plan):
-                    say("  四段都注完了。最后那条完成信号没收到，但水已经出完，这杯是成的。")
+                    say(f"  {pours_seen} 段都注完了。最后那条完成信号没收到，但水已经出完，这杯是成的。")
                     outcome = "completed_no_signal"
                     break
                 say("  咖啡机提前停了。看一眼杯里还有多少水，告诉我。")
@@ -628,14 +650,20 @@ async def run_brew(args):
         if brew_succeeded(outcome):
             duration = time.monotonic() - started
             water = payload["recipe"]["grandWater"]
+            ice = recipe_preview.ice_grams(payload)
             say("")
             say(f"冲好了。用时 {int(duration // 60)} 分 {int(duration % 60)} 秒，{pours_seen} 段都注完了。")
-            say(f"杯里大约 {round(water * CUP_WEIGHT_FACTOR)} 克——热水比冷水轻，不是 {water} 克，正常。")
-            say("先别急着喝，烫。凉一点之后花香会更清楚。")
+            if ice:
+                hot_g = round(water * CUP_WEIGHT_FACTOR)
+                say(f"杯里冰水合计大约 {expected_cup_grams(payload)} 克（约 {hot_g} 克热咖啡液 + {ice} 克冰）。")
+                say("轻轻晃匀让冰块化开就能喝了，冰镇锁住了香气。")
+            else:
+                say(f"杯里大约 {expected_cup_grams(payload)} 克——热水比冷水轻，不是 {water} 克，正常。")
+                say("先别急着喝，烫。凉一点之后花香会更清楚。")
             say("")
             if outcome == "completed_no_signal":
-                say("（机器最后那条完成通知没送到，但四段都注完了，这杯不受影响。）")
-            say("喝着偏酸、偏苦、还是太淡？说一句就行，下一杯我只改一个地方。")
+                say(f"（机器最后那条完成通知没送到，但 {pours_seen} 段都注完了，这杯不受影响。）")
+            say("喝着偏酸、偏苦、又酸又苦，还是太淡？说一句就行，下一杯我只改一个地方。")
             write_run_log(payload, outcome, pours_seen, duration, session, args.note)
             return 0
 
@@ -812,6 +840,21 @@ CHECKLIST = """冲之前请确认这几件事（一分钟）：
   5. 手机上的官方 App 已经关掉（它连着时机器不接电脑）
   放好之后跟我说一声，我就开始。"""
 
+ICED_CHECKLIST = """冲之前请确认这几件事（一分钟，冰手冲）：
+  1. 滤纸已经放进滤杯，用热水冲一下更好（去纸味）
+  2. 称好 {dose} 克咖啡豆，倒进豆仓
+  3. 杯子（建议大于 350 毫升）里先称好 {ice} 克冰块，再放到滤杯正下方摆正——别紧贴机身，冲煮中途别碰杯子
+  4. 水箱有水 / 水管通水
+  5. 手机上的官方 App 已经关掉（它连着时机器不接电脑）
+  放好之后跟我说一声，我就开始。"""
+
+
+def format_checklist(payload: dict) -> str:
+    ice = recipe_preview.ice_grams(payload)
+    if ice:
+        return ICED_CHECKLIST.format(dose=f"{payload['doseGrams']:g}", ice=ice)
+    return CHECKLIST.format(dose=f"{payload['doseGrams']:g}")
+
 
 async def run_check(args):
     """体检 + 准备清单：全部用日常话讲，不出现命令码。"""
@@ -840,7 +883,7 @@ async def run_check(args):
             say("　（现在是自动模式（A/B/C 三个预设）。冲的时候我会临时切到专业模式，冲完切回来。）")
         say("")
         if payload:
-            say(CHECKLIST.format(dose=f"{payload['doseGrams']:g}"))
+            say(format_checklist(payload))
         else:
             say("准备好了就跟我说一声。")
         return 0
@@ -862,6 +905,9 @@ async def run_save_slots(args):
     say("这一步是把配方存进机器的三个预设（A / B / C），不是冲咖啡。")
     if recipe_preview.brewer_of(payload)["experimental"]:
         say("注意：预设里不存滤杯信息。从面板按预设冲时，机器用的是它自己当前的杯型设置。")
+    ice = recipe_preview.ice_grams(payload)
+    if ice:
+        say(f"注意：预设里不存冰量提示。从面板按预设冲时，记得先在杯里放好 {ice} 克冰块。")
     say("有件事得先说清楚：机器要求三个预设一起写，而且读不回原来存的是什么。")
     say("所以写进去之后，A、B、C 三个都会变成同一份配方——你原来的预设会被覆盖。")
 

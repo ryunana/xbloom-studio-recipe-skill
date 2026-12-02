@@ -29,17 +29,18 @@ https://github.com/ryunana/xbloom-studio-recipe-skill
 
 ## 它能替你做三件事
 
-**1. 把豆子变成参数。** 你说产地、处理法、烘焙度、风味，它给出粉量、研磨档位、转速、水温、分几段注水、每段多少水。默认按原装 Omni 滤杯设计；用 V60 01 或别的滤杯，告诉它一声就行（实验性，它会记住你上次用的）。
+**1. 把豆子变成参数（热冲或急冷冰手冲）。** 你说产地、处理法、烘焙度、风味、烘焙日期，它给出粉量、研磨档位、转速、水温、分几段注水、每段多少水；想喝冰的，它会按「浓缩热萃落冰锁香」算出机内热水量与下壶预置冰量。默认按原装 Omni 滤杯设计；用 V60 01 或别的滤杯，告诉它一声就行（实验性，它会记住你上次用的）。
 
 **2. 换算研磨。** 你平时用 C40，告诉它几格，它换算成 xBloom 的档位。
 
-**3. 不好喝的时候告诉你改哪一个。** 太酸？太苦？太薄？每次只让你动一个变量，不动三个，这样你才知道是哪一步起了作用。
+**3. 不好喝的时候告诉你改哪一个。** 太酸？太苦？又酸又苦？不酸不苦只是淡？每次只让你动一个变量，不动三个，这样你才知道是哪一步起了作用。
 
 ## 你可以这样问它 / Example prompts
 
-- 这支豆子出个方案：埃塞俄比亚日晒，浅烘，闻着是橙花和柠檬
+- 这支豆子出个方案：埃塞俄比亚日晒，浅烘，3 天前刚烘好，闻着是橙花和柠檬
+- 夏天想喝冰的，用上面这支豆子出个急冷冰手冲方案
 - 我平时 C40 磨 30 格，换成 xBloom 是几档
-- 这杯太酸了，只改一个地方
+- 这杯又酸又苦，只改一个地方
 
 有包装袋照片就直接发图，它能自己看。
 
@@ -68,8 +69,10 @@ https://github.com/ryunana/xbloom-studio-recipe-skill
 | 电脑说没权限 | 按它给的路径打开授权开关，**完全退出那个程序再打开**（权限只在启动时读一次） |
 | 冲出来太酸 / 中段空 | 研磨调细 2 档 |
 | 冲出来发苦 / 舌面干 | 研磨调粗 2 档 |
-| 有味道但整体偏薄 | 第一段注水后的等待时间加长 |
-| 杯里的克数比配方少 | **正常**。热水比冷水轻，240 毫升大约 231 克，不是少了 |
+| 又酸又苦同时出现 | 粉床没润匀（通道效应）：中心注水改螺旋，或打开第一段注水后振动，别乱动研磨 |
+| 有酸甜但偏薄 | 第一段注水后的等待时间加长 |
+| 不酸也不苦，纯粹水感淡 | 浓度不够：总水量调少一点（如 240→225 毫升，各段按比例重算），别调细研磨 |
+| 杯里的克数比配方少 | **正常**。热水比冷水轻，240 毫升大约 231 克（冰手冲为热咖啡液加预置冰重），不是少了 |
 
 ## 想深入看技术细节
 
@@ -149,9 +152,9 @@ permission first, then ask me.
 
 ### What it does
 
-1. **Beans → parameters**: dose, grind, RPM, temperature, pour stages, water per stage.
+1. **Beans → parameters (hot or iced flash-brew)**: dose, grind, RPM, temperature, pour stages, water per stage, plus roast-age bloom degassing and iced hot-water/ice split.
 2. **C40 conversion**: tell it your C40 clicks, get the xBloom setting.
-3. **One-variable fixes**: sour, bitter, or thin — it changes one thing at a time.
+3. **One-variable fixes**: sour, bitter, sour-and-bitter channeling, or watery low-TDS — it changes one thing at a time.
 
 ### You need
 
@@ -180,7 +183,9 @@ Read [references/device-facts.md](references/device-facts.md) before touching ha
 | Permission denied | Open the switch, then **fully quit and reopen** that program |
 | Sour / hollow | Grind 2 steps finer |
 | Bitter / drying | Grind 2 steps coarser |
-| Cup weighs less than the recipe says | Normal — hot water is lighter, 240 ml ≈ 231 g |
+| Sour and bitter together | Channeling: switch Center pour to Spiral or enable bloom-after vibration |
+| Watery, yet neither sour nor bitter | Low TDS: tighten brew ratio (e.g. 240→225 ml across all pours) rather than grinding finer |
+| Cup weighs less than the recipe says | Normal — hot water is lighter, 240 ml ≈ 231 g (iced brews add pre-placed ice weight) |
 
 MIT licensed. Not affiliated with xBloom.
 
