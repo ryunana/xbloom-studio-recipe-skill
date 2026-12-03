@@ -413,7 +413,7 @@ class ListenTests(unittest.TestCase):
 class MappedCodesTests(unittest.TestCase):
     """2026-11-09 真机测绘回来的码，不能再被标"不认识"。#17"""
 
-    MAPPED = (9010, 9011, 40515, 40516, 40517, 40522, 50029, 50036, 65534,
+    MAPPED = (9010, 9011, 40515, 40529, 40516, 40517, 40522, 50029, 50036, 65534,
               8100, 8022, 8017, 8102, 8104, 8001, 8004, 8002, 11511,
               40505, 40526, 40506, 40507, 9000, 9002, 9004, 9007, 9008, 8105, 8106)
 
@@ -427,8 +427,64 @@ class MappedCodesTests(unittest.TestCase):
         self.assertEqual(timeline.summary(), {})
 
     def test_mapped_codes_have_names(self):
-        for code in (9010, 9011, 40515, 40516, 40517):
+        for code in (9010, 9011, 40515, 40529, 40516, 40517):
             self.assertIn(code, brew.CODE_NAMES)
+
+    def test_brew_wait_with_40529_does_not_warn_unknown(self):
+        """实测 40515 → 40529 → 40516 长 WAIT 序列：不能在冲煮中误报"我不认识的消息"。#25"""
+        import asyncio
+        import tempfile
+        import types
+        from unittest.mock import AsyncMock, patch
+
+        payload = json.loads(EXAMPLE.read_text())
+
+        class FakeClient:
+            async def write_gatt_char(self, *_a, **_kw):
+                return None
+
+            async def disconnect(self):
+                return None
+
+        class FakeSession:
+            info = {"serial": "TEST", "firmware": "V12.0D.400", "mode": "Pro"}
+            initial_mode = "Pro"
+            timeline = brew.Timeline()
+
+            def __init__(self):
+                self.events = asyncio.Queue()
+                for code in (40510, 40510, 40510, 40515, 40529, 40516, 40510, 40511):
+                    self.events.put_nowait({"code": code})
+
+            async def wait_for(self, code, timeout=3, allow_refusal=False):
+                if code == brew.EVENT_DONE:
+                    return None
+                return {"code": code, "status": "ack"}
+
+        session = FakeSession()
+        with tempfile.TemporaryDirectory() as temp:
+            os.environ["XBLOOM_RUNS_DIR"] = temp
+            self.addCleanup(os.environ.pop, "XBLOOM_RUNS_DIR", None)
+            args = types.SimpleNamespace(
+                recipe=str(EXAMPLE), load=False, start=True, timeout=10.0,
+                note=None, verbose=False, experimental_ok=False, force=True,
+                address=None, name=None, scan_timeout=1.0,
+            )
+            out = io.StringIO()
+            with patch.object(brew, "require_linked",
+                              AsyncMock(return_value=(FakeClient(), session))), \
+                 patch.object(brew, "FRAME_GAP", 0.0), \
+                 patch.object(brew, "SETTLE_AFTER_SESSION", 0.0), \
+                 patch("asyncio.sleep", AsyncMock(return_value=None)), \
+                 contextlib.redirect_stdout(out):
+                code = asyncio.run(brew.run_brew(args))
+            record = json.loads(next(Path(temp).glob("*.json")).read_text())
+        narration = out.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("WAIT", narration)
+        self.assertIn("恢复出水", narration)
+        self.assertNotIn("不认识的消息", narration)
+        self.assertEqual(record.get("timeline_unknown_codes", {}), {})
 
 
 class IcedBrewCliTests(unittest.TestCase):

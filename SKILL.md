@@ -3,7 +3,7 @@ name: xbloom-studio-recipe
 description: Generate device-constrained xBloom Studio App recipes (hot or flash-brew iced) from coffee-bean parameters, with C40 conversion, roast-age degassing, RO-water compensation and five-symptom one-variable troubleshooting; then load and brew the reviewed recipe on a real machine over local Bluetooth.
 license: MIT
 metadata:
-  version: 1.4.6
+  version: 1.4.7
   author: chengway.wang
   platforms: [macos, linux, windows]
   tags: [coffee, xbloom, xbloom-studio, brewing, recipe, pourover, iced-coffee, bluetooth]
@@ -181,9 +181,13 @@ Rules that are not negotiable, each backed by a capture or the firmware:
   those come from the machine as it works, one per stage. Treat "all stages seen plus
   a stop ack" as a finished cup and say so plainly — never tell the person it failed
   when the water already went through.
-- Machine-state codes, mapped on hardware 2026-11-09 (#17): `9010`/`9011` = the
-  person pressed pause/resume on the machine; `40515`→`40516` = the machine held
-  then released on its own — the `WAIT` candidate; `40517` = idling alert (`+BEANS`);
+- Machine-state codes, mapped on hardware 2026-11-09 (#17) and 30fps video 2026-12-03 (#25): `9010`/`9011` = the
+  person pressed pause/resume on the machine; `40515`→`40516` = the machine entered and
+  exited `WAIT` on its own (`40515` switches the screen readout to `WAIT` and stops the
+  pump when retained dripper liquid `dispensed_ml − scale_g` crosses `8104` `theMax`;
+  `40529` fires mid-`WAIT` once that delta drops back across `theMax` or a vessel touches
+  the scale while the screen stays on `WAIT`; `40516` restores the volume readout and
+  resumes pouring); `40517` = idling alert (`+BEANS`);
   `40522` = `+WATER`; `40513` = wrap-up after an aborted-from-pause brew or when the
   done screen is dismissed by button (removing the cup does not emit it). A `40513`
   while a brew is still being awaited means the brew was aborted — stop waiting.
