@@ -43,9 +43,11 @@ visible rather than implied:
 - **[单源]** stated by one source only, not cross-confirmed
 
 Where a claim rests on a single source it is marked as such instead of being presented
-as established fact. Two items remain unconfirmed and are labelled accordingly: the
-exact meaning of the cup-range parameters, and where a machine reports the reason when
-it refuses a command.
+as established fact. Omni's `(110, 90)` cup-range parameters have been hardware- and
+video-confirmed as the dripper retention thresholds (`dispensed_ml − scale_g`) for
+`WAIT` overflow protection; non-Omni cup-range defaults and where a machine reports the
+reason when it refuses a command remain labelled as unconfirmed in
+`references/device-facts.md`.
 
 Parameter ranges were taken from the machine and the official app, **not** from any
 third-party tool — several community projects expose ranges wider than the hardware

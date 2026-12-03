@@ -65,8 +65,9 @@ EVENT_AWAKE = 8011       # RD_MachineNotSleeping
 # 2026-11-09 真机测绘（#17）：屏幕状态 ↔ 通知码
 EVENT_PAUSE = 9010       # 人在机器上按暂停；手动中止前也会先发它
 EVENT_RESUME = 9011      # 人按恢复
-EVENT_HELD = 40515       # 冲煮挂起：机器自己 WAIT、人暂停、缺水都用它
-EVENT_RELEASED = 40516  # 挂起解除（WAIT 结束 / 续冲）
+EVENT_HELD = 40515       # 冲煮挂起：30fps 录像确认精确对应屏幕切为 WAIT 停泵（人暂停、缺水也发它）
+EVENT_HOLD_SETTLING = 40529  # WAIT 期间滤杯蓄水差值回落越过上限 / 秤承重恢复判定脉冲（屏幕保持 WAIT，#25）
+EVENT_RELEASED = 40516  # 挂起解除（屏幕 WAIT 原位变回水量并续冲）
 EVENT_IDLING = 40517     # 空转告警：实测对应 +BEANS（开源表 Error: Idling）
 EVENT_WRAPUP = 40513     # 收尾：挂起后中止、或按键退出完成页时发
 
@@ -76,7 +77,7 @@ CODE_NAMES = {
     40511: "停止", 40519: "停止", EVENT_NO_WATER: "缺水",
     EVENT_SLEEPING: "入睡", EVENT_AWAKE: "唤醒",
     EVENT_PAUSE: "暂停", EVENT_RESUME: "恢复",
-    EVENT_HELD: "挂起", EVENT_RELEASED: "解除挂起",
+    EVENT_HELD: "挂起", EVENT_HOLD_SETTLING: "挂起排空判定", EVENT_RELEASED: "解除挂起",
     EVENT_IDLING: "空转告警", EVENT_WRAPUP: "收尾",
     8023: "活动状态", 40502: "咖啡开始",
     8203: "磨盘位置异常", 8204: "投粉或水量异常",
@@ -98,7 +99,8 @@ TELEMETRY_CODES = {20501: "秤读数", 40523: "累计水量"}
 # 40502 咖啡开始、40513 收尾：同类项目抓包里每杯都有，属正常流程。
 # 命令应答与研磨阶段码（40505/40526/40506/40507，语义未完全确认）都属已知范围。#17
 KNOWN_CODES = {EVENT_INFO, EVENT_DONE, EVENT_POUR, EVENT_NO_WATER, EVENT_SLEEPING, EVENT_AWAKE,
-               EVENT_PAUSE, EVENT_RESUME, EVENT_HELD, EVENT_RELEASED, EVENT_IDLING, EVENT_WRAPUP,
+               EVENT_PAUSE, EVENT_RESUME, EVENT_HELD, EVENT_HOLD_SETTLING, EVENT_RELEASED,
+               EVENT_IDLING, EVENT_WRAPUP,
                8023, 40502, 40505, 40526, 40506, 40507, *EVENT_STOPPED, *TELEMETRY_CODES,
                8100, 8022, 8017, 8102, 8104, 8001, 8004, 8002, 11511, 50029, 50036, 65534,
                9000, 9002, 9004, 9007, 9008, 8105, 8106}
