@@ -671,3 +671,286 @@ class IcedBrewCliTests(unittest.TestCase):
         msg = brew.human_failure(recipe_preview.PreviewError("热水量与预放冰重合计不能超过 500"))
         self.assertIn("这份配方有一项参数不对", msg)
         self.assertNotIn("机器屏幕", msg)
+
+
+class DrawdownScaleTests(unittest.TestCase):
+    """停泵（40511）后继续监听实时秤读数（20501）直到余水滴完，并播报实测杯重。#27"""
+
+    def test_session_unpacks_live_scale_and_volume_values(self):
+        import asyncio
+        session = brew.Session()
+        session.timeline.begin()
+        session.on_notify(None, bytearray(fake_frame(20501, payload=struct.pack("<f", 151.9))))
+        session.on_notify(None, bytearray(fake_frame(40523, payload=struct.pack("<f", 240000.0))))
+        ev1 = asyncio.run(session.events.get())
+        ev2 = asyncio.run(session.events.get())
+        self.assertEqual(ev1["value"], 151.9)
+        self.assertEqual(ev2["value"], 240000.0)
+        self.assertEqual(session.last_scale_g, 151.9)
+        self.assertEqual(session.last_water_ul, 240000.0)
+
+    def test_brew_waits_past_8s_until_scale_plateaus_and_logs_measured_weight(self):
+        """复现真机场景：138s 停泵时秤重 138.3g，之后滴滤 34 秒到 196.5g 稳重才收尾。"""
+        import asyncio
+        import tempfile
+        import types
+        from unittest.mock import AsyncMock, patch
+
+        # 时间轴：(t, event_dict)，模拟从第 1 段注水到 40511 停泵，再持续滴滤 34 秒稳重
+        scripted = [
+            (28.5, {"code": 40510}),
+            (58.0, {"code": 40510}),
+            (87.0, {"code": 40510}),
+            (114.0, {"code": 40510}),
+            (138.0, {"code": 20501, "value": 138.3}),
+            (138.1, {"code": 40511}),
+            # 停泵后前 18 秒快速下水（远超旧逻辑的 8 秒断连点 146s / ~152g）
+            (142.0, {"code": 20501, "value": 146.7}),
+            (146.0, {"code": 20501, "value": 152.4}),
+            (152.0, {"code": 20501, "value": 168.0}),
+            (158.0, {"code": 20501, "value": 183.5}),
+            (163.0, {"code": 20501, "value": 193.2}),
+            (165.0, {"code": 20501, "value": 196.4}),
+            (166.0, {"code": 20501, "value": 196.4}),
+            # 166.0s -> 172.5s 连续 6.5 秒波动 <= 0.2g，判定滴干稳重
+            (168.0, {"code": 20501, "value": 196.5}),
+            (170.0, {"code": 20501, "value": 196.4}),
+            (172.5, {"code": 20501, "value": 196.5}),
+        ]
+        clock = {"now": 0.0}
+
+        class TimedQueue:
+            def __init__(self, items):
+                self._items = list(items)
+
+            async def get(self):
+                t, ev = self._items.pop(0)
+                clock["now"] = t
+                return ev
+
+        class FakeClient:
+            async def write_gatt_char(self, *_a, **_kw):
+                return None
+
+            async def disconnect(self):
+                return None
+
+        class FakeSession:
+            info = {"serial": "J15TEST", "firmware": "V12.0D.400", "mode": "Pro"}
+            initial_mode = "Pro"
+            last_scale_g = None
+            timeline = brew.Timeline(clock=lambda: clock["now"])
+
+            def __init__(self):
+                self.events = TimedQueue(scripted)
+
+            async def wait_for(self, code, timeout=3, allow_refusal=False):
+                return {"code": code, "status": "ack"}
+
+        with tempfile.TemporaryDirectory() as temp:
+            os.environ["XBLOOM_RUNS_DIR"] = temp
+            self.addCleanup(os.environ.pop, "XBLOOM_RUNS_DIR", None)
+            args = types.SimpleNamespace(
+                recipe=str(EXAMPLE), load=False, start=True, timeout=300.0,
+                note=None, verbose=False, experimental_ok=False, force=True,
+                address=None, name=None, scan_timeout=1.0,
+            )
+            out = io.StringIO()
+            with patch.object(brew, "require_linked",
+                              AsyncMock(return_value=(FakeClient(), FakeSession()))), \
+                 patch.object(brew, "BREW_CLOCK", lambda: clock["now"]), \
+                 patch.object(brew, "FRAME_GAP", 0.0), \
+                 patch.object(brew, "SETTLE_AFTER_SESSION", 0.0), \
+                 patch("asyncio.sleep", AsyncMock(return_value=None)), \
+                 contextlib.redirect_stdout(out):
+                code = asyncio.run(brew.run_brew(args))
+            record = json.loads(next(Path(temp).glob("*.json")).read_text())
+
+        narration = out.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("停泵时秤读数 138.3 克", narration)
+        self.assertIn("滴滤完成，秤读数稳定在 196.5 克", narration)
+        self.assertIn("机器秤实测读数 196.5 克", narration)
+        self.assertIn("注水+滴滤萃取 2 分 24 秒", narration)
+        for jargon in ("40511", "40512", "20501", "BLE", "MTU"):
+            self.assertNotIn(jargon, narration)
+        self.assertEqual(record["pump_stop_scale_g"], 138.3)
+        self.assertEqual(record["final_scale_g"], 196.5)
+        self.assertEqual(record["drawdown_state"], "settled")
+        self.assertEqual(record["drawdown_s"], 34.4)
+        self.assertEqual(record["extraction_s"], 144.0)
+        self.assertEqual(record["duration_s"], 172.5)
+
+    def test_cup_removed_mid_drawdown_preserves_pre_lift_weight(self):
+        """用户不等滴完就端走下壶：连续骤降帧确认端杯并立刻收尾，保留端走前的实测液重。"""
+        import asyncio
+        import types
+
+        clock = {"now": 100.0}
+        items = [
+            (101.0, {"code": 20501, "value": 152.0}),
+            (102.0, {"code": 20501, "value": 160.4}),
+            (104.0, {"code": 20501, "value": 184.0}),
+            (104.9, {"code": 20501, "value": 184.2}),
+            (105.0, {"code": 20501, "value": 184.2}),
+            (105.2, {"code": 20501, "value": 176.0}),   # 抬壶过渡帧（尚未跌满 15g，不应污染峰值）
+            (105.4, {"code": 20501, "value": -212.0}),  # 端走玻璃分享壶（第 1 帧）
+            (105.5, {"code": 20501, "value": -212.0}),  # 第 2 帧
+            (105.6, {"code": 20501, "value": -212.0}),  # 第 3 帧确认
+        ]
+
+        class TimedQueue:
+            async def get(self):
+                t, ev = items.pop(0)
+                clock["now"] = t
+                return ev
+
+        session = types.SimpleNamespace(events=TimedQueue())
+        info = asyncio.run(brew.await_drawdown(
+            session, 138.0, clock=lambda: clock["now"]
+        ))
+        self.assertEqual(info["drawdown_state"], "cup_removed")
+        self.assertEqual(info["final_scale_g"], 184.2)
+        self.assertEqual(info["pump_stop_scale_g"], 138.0)
+
+    def test_single_frame_positive_and_negative_glitches_do_not_false_trigger_cup_removed(self):
+        """真机偶发单帧正向尖峰（如 26.9→138.7→30.5）或单帧负跳变，不能误判端杯或写入假峰值。"""
+        import asyncio
+        import types
+
+        clock = {"now": 50.0}
+        items = [
+            (51.0, {"code": 20501, "value": 150.4}),
+            (51.1, {"code": 20501, "value": 248.7}),   # 单帧正向毛刺（+98g）
+            (51.2, {"code": 20501, "value": 150.8}),   # 立即回落正常曲线
+            (53.0, {"code": 20501, "value": 188.0}),
+            (54.0, {"code": 20501, "value": 195.2}),
+            (54.1, {"code": 20501, "value": 0.0}),     # 单帧负毛刺（仅 1 帧 < 3 帧确认阈值）
+            (55.0, {"code": 20501, "value": 195.3}),
+            (57.0, {"code": 20501, "value": 195.4}),
+            (59.0, {"code": 20501, "value": 195.3}),
+            (61.5, {"code": 20501, "value": 195.4}),
+        ]
+
+        class TimedQueue:
+            async def get(self):
+                t, ev = items.pop(0)
+                clock["now"] = t
+                return ev
+
+        session = types.SimpleNamespace(events=TimedQueue())
+        info = asyncio.run(brew.await_drawdown(
+            session, 148.0, clock=lambda: clock["now"]
+        ))
+        self.assertEqual(info["drawdown_state"], "settled")
+        self.assertEqual(info["final_scale_g"], 195.4)
+
+    def test_truncated_or_nan_telemetry_frames_are_ignored_safely(self):
+        """短于 16B 的截断遥测帧或 NaN/Inf 浮点帧必须丢弃载荷，不能把 CRC 解成乱值或污染 JSON。"""
+        # 14B 短帧（只有 2B 载荷 + 2B CRC = 14B，不足 16B）
+        short_packet = bytes([0x58, 0x02, 0x07]) + struct.pack("<H", 20501) + struct.pack("<I", 14) + b"\xC1\x00\x00\xFF\x7F"
+        self.assertIsNone(brew.unpack_telemetry_value(short_packet))
+        # NaN 与 +Inf 帧
+        nan_packet = fake_frame(20501, payload=struct.pack("<f", float("nan")))
+        inf_packet = fake_frame(20501, payload=struct.pack("<f", float("inf")))
+        self.assertIsNone(brew.unpack_telemetry_value(nan_packet))
+        self.assertIsNone(brew.unpack_telemetry_value(inf_packet))
+
+        session = brew.Session()
+        session.timeline.begin()
+        session.on_notify(None, bytearray(nan_packet))
+        session.on_notify(None, bytearray(inf_packet))
+        self.assertIsNone(session.last_scale_g)
+        self.assertNotIn("value", session.timeline.entries[0])
+
+    def test_zero_scale_reading_warns_vessel_not_on_scale_instead_of_claiming_normal(self):
+        """悬空/外置秤导致 20501 全程为 0.0g 时，不能胡说'0.0 克属正常范围'。"""
+        import asyncio
+        import tempfile
+        import types
+        from unittest.mock import AsyncMock, patch
+
+        scripted = [
+            (10.0, {"code": 40510}),
+            (20.0, {"code": 40510}),
+            (30.0, {"code": 40510}),
+            (40.0, {"code": 40510}),
+            (50.0, {"code": 20501, "value": 0.0}),
+            (50.1, {"code": 40511}),
+            (53.0, {"code": 20501, "value": 0.0}),
+            (57.0, {"code": 20501, "value": 0.0}),
+        ]
+        clock = {"now": 0.0}
+
+        class TimedQueue:
+            async def get(self):
+                t, ev = scripted.pop(0)
+                clock["now"] = t
+                return ev
+
+        class FakeClient:
+            async def write_gatt_char(self, *_a, **_kw):
+                return None
+
+            async def disconnect(self):
+                return None
+
+        class FakeSession:
+            info = {"serial": "J15TEST", "firmware": "V12.0D.400", "mode": "Pro"}
+            initial_mode = "Pro"
+            last_scale_g = None
+            timeline = brew.Timeline(clock=lambda: clock["now"])
+
+            def __init__(self):
+                self.events = TimedQueue()
+
+            async def wait_for(self, code, timeout=3, allow_refusal=False):
+                return {"code": code, "status": "ack"}
+
+        with tempfile.TemporaryDirectory() as temp:
+            os.environ["XBLOOM_RUNS_DIR"] = temp
+            self.addCleanup(os.environ.pop, "XBLOOM_RUNS_DIR", None)
+            args = types.SimpleNamespace(
+                recipe=str(EXAMPLE), load=False, start=True, timeout=300.0,
+                note=None, verbose=False, experimental_ok=False, force=True,
+                address=None, name=None, scan_timeout=1.0,
+            )
+            out = io.StringIO()
+            with patch.object(brew, "require_linked",
+                              AsyncMock(return_value=(FakeClient(), FakeSession()))), \
+                 patch.object(brew, "BREW_CLOCK", lambda: clock["now"]), \
+                 patch.object(brew, "FRAME_GAP", 0.0), \
+                 patch.object(brew, "SETTLE_AFTER_SESSION", 0.0), \
+                 patch("asyncio.sleep", AsyncMock(return_value=None)), \
+                 contextlib.redirect_stdout(out):
+                code = asyncio.run(brew.run_brew(args))
+        narration = out.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("未压在内置秤上", narration)
+        self.assertNotIn("属正常范围", narration)
+
+    def test_scale_silence_does_not_hang_when_volume_heartbeats_continue(self):
+        """即使 40523 水量帧继续推，只要 20501 秤读数中断满静默阈值就按 telemetry_silent 收尾。"""
+        import asyncio
+        import types
+
+        clock = {"now": 10.0}
+        items = [
+            (13.0, {"code": 40523, "value": 240000.0}),
+            (18.5, {"code": 40523, "value": 240000.0}),
+        ]
+
+        class TimedQueue:
+            async def get(self):
+                if not items:
+                    await asyncio.sleep(0.05)
+                t, ev = items.pop(0)
+                clock["now"] = t
+                return ev
+
+        session = types.SimpleNamespace(events=TimedQueue())
+        info = asyncio.run(brew.await_drawdown(
+            session, 145.0, clock=lambda: clock["now"]
+        ))
+        self.assertEqual(info["drawdown_state"], "telemetry_silent")
+        self.assertEqual(info["final_scale_g"], 145.0)

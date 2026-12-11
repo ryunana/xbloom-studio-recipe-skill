@@ -3,7 +3,7 @@ name: xbloom-studio-recipe
 description: Generate device-constrained xBloom Studio App recipes (hot or flash-brew iced) from coffee-bean parameters, with C40 conversion, roast-age degassing, RO-water compensation and five-symptom one-variable troubleshooting; then load and brew the reviewed recipe on a real machine over local Bluetooth.
 license: MIT
 metadata:
-  version: 1.4.7
+  version: 1.4.8
   author: chengway.wang
   platforms: [macos, linux, windows]
   tags: [coffee, xbloom, xbloom-studio, brewing, recipe, pourover, iced-coffee, bluetooth]
@@ -84,8 +84,9 @@ brewed, follow this order and nothing else. Read
    connects, shakes hands, sends dose + cup range + recipe, and stops before the
    execute frame. Nothing is brewed.
 6. **Brew**: `python3 scripts/xbloom_brew.py brew --recipe recipes/current.json --start`
-   adds the execute frame after a 3-second warning, then waits for the machine to
-   report `40512` (RD_ENJOY). For an experimental brewer it refuses and prints a
+   adds the execute frame after a 3-second warning, then watches every pour stage, pump
+   stop (`40511` / `40512`), and live scale (`20501`) drawdown until the cup weight
+   settles. For an experimental brewer it refuses and prints a
    checklist instead; see [Choosing the brewer](#choosing-the-brewer).
 
 ## Choosing the brewer
@@ -177,10 +178,14 @@ Rules that are not negotiable, each backed by a capture or the firmware:
   whole notification disappears when the link is weak, and then nothing arrives after
   the stop ack. On firmware V12.0D.400 it is not merely lossy: three mapped brews
   ended with `40511` and no `40512` at all, so the machine may simply never send it
-  (#6). The reliable evidence is **every pour stage having been reported**:
-  those come from the machine as it works, one per stage. Treat "all stages seen plus
-  a stop ack" as a finished cup and say so plainly — never tell the person it failed
-  when the water already went through.
+  (#6). Moreover, `40511` fires the instant the water pump finishes dispensing
+  `grandWater` — while 50–100 g of liquid is still draining through the dripper (#27).
+  When live scale telemetry (`20501`) is active, `xbloom_brew.py brew --start` keeps
+  listening past `40511` until the scale reading settles (`<= 0.3 g` spread across a
+  `6 s` window, or early cup removal / timeout) before disconnecting, so both duration
+  and final cup weight reflect full drawdown. The reliable completion evidence is
+  **every pour stage having been reported** plus pump stop / drawdown settlement:
+  never tell the person it failed when the water already went through.
 - Machine-state codes, mapped on hardware 2026-11-09 (#17) and 30fps video 2026-12-03 (#25): `9010`/`9011` = the
   person pressed pause/resume on the machine; `40515`→`40516` = the machine entered and
   exited `WAIT` on its own (`40515` switches the screen readout to `WAIT` and stops the
@@ -200,8 +205,9 @@ Rules that are not negotiable, each backed by a capture or the firmware:
   grind-size/rpm sub-pages).
   Telemetry semantics verified on hardware: `40523` = cumulative
   dispensed water in µL (pauses freeze it, resumes continue exactly), `20501` =
-  scale reading in grams (matches the panel; its small in-brew values are not yet
-  confirmed — may be flow rate or a tared delta).
+  tared lower-vessel scale reading in grams (matches the panel in scale mode, climbs
+  continuously as liquid drips into the server during a brew, and keeps streaming after
+  `40511` pump stop until tail drawdown finishes).
 - Never retry a sent command automatically. On timeout, look at the machine first.
 - **Every brew record carries a notification timeline** (`timeline` in `runs/*.json`:
   seconds since the brew started, code, raw bytes; weight/volume telemetry thinned to
@@ -247,10 +253,12 @@ says while preparing, brewing and troubleshooting has to be everyday language.
 - During the brew, narrate by what is happening, not by code: "第 2 段：65 毫升，94 度".
 - When something fails, say what to DO next, not what broke. "找不到咖啡机" is
   useless; "把手机上的 App 关掉，它在占着连接" is actionable.
-- Pre-empt the two questions everyone asks afterwards: why a hot cup weighs less than
-  the water number (hot water is lighter — 240 ml ≈ 231 g; for iced brews, expected
-  total weight is roughly `hot_water × 0.9634 + ice_grams`, and tell them to swirl the
-  ice rather than saying "it's hot, let it cool"), and what to say about
+- Pre-empt the two questions everyone asks afterwards: why the cup or live scale
+  reading weighs less than the water number (coffee grounds retain roughly `2×` dose
+  in water, hot water is lighter — 240 ml ≈ 231 g — and the built-in scale has a
+  hot-liquid offset; for iced brews, expected total weight is roughly
+  `hot_water × 0.9634 + ice_grams`, and tell them to swirl the ice rather than saying
+  "it's hot, let it cool"), and what to say about
   taste (one word is enough).
 - **Taste feedback is optional by design.** A shared install will rarely get it. The
   run log keeps machine-side evidence instead — parameters, stage count, duration,

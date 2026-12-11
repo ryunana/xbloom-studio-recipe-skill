@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import struct
 import subprocess
@@ -92,9 +93,86 @@ CODE_NAMES = {
 
 # 高频遥测：秤读数 / 累计水量约每 0.1 秒一条，一杯 3 分钟近 2000 条，全记会让记录文件失控。
 # 这两类每秒最多留一条；其余一切（包括没见过的码）每条都留。#13 #6
-# 实测语义（2026-11-09 测绘）：20501 = 秤读数（克，0.1 精度，称重模式下与屏幕一致；
-#   冲煮中显示的小数值语义未确认，可能是流速或去皮增量）；40523 = 累计出水量（微升）。
-TELEMETRY_CODES = {20501: "秤读数", 40523: "累计水量"}
+# 实测语义（2026-11-09 ~ 2026-12-11 连续真冲确认）：20501 = 下壶去皮实时秤读数（克，0.1 精度，
+#   停泵 40511 后仍持续推送直至尾段余水滴完）；40523 = 累计泵出水量（微升）。
+EVENT_SCALE = 20501
+EVENT_VOLUME = 40523
+TELEMETRY_CODES = {EVENT_SCALE: "秤读数", EVENT_VOLUME: "累计水量"}
+
+# 停泵（40511）后的尾段滴滤排空监控参数（#27）：
+# 40511 在水泵刚泵满目标水量瞬间即触发，此时滤杯内仍有 50–100 g 水正在往下滴。
+BREW_CLOCK = time.monotonic
+POST_STOP_DONE_WAIT = 8.0        # 无秤遥测时等待 40512 的兜底秒数
+DRAWDOWN_SETTLE_WINDOW = 6.0     # 连续多少秒秤增重不超过阈值，判为尾段水滴干
+DRAWDOWN_SETTLE_DELTA_G = 0.3    # 稳重滑窗内允许的最大波动/增重（克，兼容 ±0.1g 秤抖动）
+DRAWDOWN_SILENCE_TIMEOUT = 8.0   # 停泵后若秤读数连续中断满此秒数，按静默收尾
+DRAWDOWN_MAX_SECONDS = 90.0      # 停泵后最多盯多久滴滤（细粉严重糊底时的兜底上限）
+CUP_REMOVED_DROP_G = 15.0        # 秤读数较峰值骤降超过此值，视为候选端杯
+CUP_REMOVED_CONFIRM_SAMPLES = 3  # 连续多少帧骤降才确认端杯（过滤单帧负毛刺）
+
+
+def unpack_telemetry_value(packet: bytes) -> float | None:
+    """解包 20501/40523 完整 16 字节帧中的 float32 载荷（10B 头 + 4B float + 2B CRC），过滤 NaN/Inf。"""
+    if len(packet) < 16:
+        return None
+    try:
+        raw = struct.unpack_from("<f", packet, 10)[0]
+    except struct.error:
+        return None
+    if not math.isfinite(raw):
+        return None
+    return round(raw, 1)
+
+
+class ScaleTracker:
+    """对 20501 实时秤读数做三点中值滤波（过滤真机偶发单帧正向尖峰）与连帧端杯确认（#27）。"""
+
+    def __init__(self, initial_g: float | None = None):
+        self.raw_window: list[float] = []
+        self.current_g: float | None = None
+        self.peak_g: float | None = None
+        self.drop_streak: int = 0
+        self.cup_removed: bool = False
+        if initial_g is not None and math.isfinite(initial_g):
+            val = round(float(initial_g), 1)
+            self.raw_window.append(val)
+            self.current_g = val
+            self.peak_g = val
+
+    def reset(self):
+        self.raw_window.clear()
+        self.current_g = None
+        self.peak_g = None
+        self.drop_streak = 0
+        self.cup_removed = False
+
+    def feed(self, raw_g: float, *, track_peak: bool = True) -> float | None:
+        if raw_g is None or not math.isfinite(float(raw_g)):
+            return self.current_g
+        val = round(float(raw_g), 1)
+        if (self.peak_g is not None and self.peak_g >= 10.0
+                and val < self.peak_g - CUP_REMOVED_DROP_G):
+            self.drop_streak += 1
+            if self.drop_streak >= CUP_REMOVED_CONFIRM_SAMPLES:
+                self.cup_removed = True
+                self.current_g = self.peak_g
+            return self.current_g
+
+        self.drop_streak = 0
+        self.raw_window.append(val)
+        if len(self.raw_window) > 3:
+            self.raw_window.pop(0)
+        if len(self.raw_window) == 3:
+            filtered = sorted(self.raw_window)[1]
+        elif len(self.raw_window) == 2:
+            filtered = min(self.raw_window)
+        else:
+            filtered = val
+
+        self.current_g = filtered
+        if track_peak and (self.peak_g is None or filtered > self.peak_g):
+            self.peak_g = filtered
+        return filtered
 # 已经认识、不用提醒的码：日常心跳/回显（8023 活动状态等）也算，避免每杯都弹提示
 # 40502 咖啡开始、40513 收尾：同类项目抓包里每杯都有，属正常流程。
 # 命令应答与研磨阶段码（40505/40526/40506/40507，语义未完全确认）都属已知范围。#17
@@ -137,11 +215,10 @@ class Timeline:
         entry = {"t": round(now, 1), "code": code, "hex": packet.hex().upper()}
         if status:
             entry["status"] = status
-        if code in TELEMETRY_CODES and len(packet) >= 14:
-            try:
-                entry["value"] = round(struct.unpack_from("<f", packet, 10)[0], 1)
-            except struct.error:
-                pass
+        if code in TELEMETRY_CODES:
+            value = unpack_telemetry_value(packet)
+            if value is not None:
+                entry["value"] = value
         self.entries.append(entry)
 
     def summary(self):
@@ -280,7 +357,8 @@ def expected_cup_grams(payload: dict) -> int:
     return round(water * CUP_WEIGHT_FACTOR + ice)
 
 
-def write_run_log(payload, outcome, pours_seen, duration, session, note=None):
+def write_run_log(payload, outcome, pours_seen, duration, session, note=None, *,
+                  extraction_s=None, final_scale_g=None, drawdown_info=None):
     """每次冲煮留一条记录。没有口感也能用：机器侧的数据本身就是证据。"""
     try:
         folder = runs_dir()
@@ -300,6 +378,14 @@ def write_run_log(payload, outcome, pours_seen, duration, session, note=None):
             "mode_before": session.initial_mode,
             "taste_note": note,
         }
+        if extraction_s is not None:
+            record["extraction_s"] = round(extraction_s, 1)
+        if final_scale_g is not None:
+            record["final_scale_g"] = round(final_scale_g, 1)
+        if drawdown_info is not None:
+            record["pump_stop_scale_g"] = drawdown_info["pump_stop_scale_g"]
+            record["drawdown_s"] = drawdown_info["drawdown_s"]
+            record["drawdown_state"] = drawdown_info["drawdown_state"]
         if ice:
             record["ice_grams"] = ice
         timeline = getattr(session, "timeline", None)
@@ -372,6 +458,8 @@ class Session:
         self.events: asyncio.Queue = asyncio.Queue()
         self.info = None
         self.sleeping = None      # None = 未知，True/False 由 8009/8011 更新
+        self.last_scale_g = None
+        self.last_water_ul = None
         self._assembler = Assembler()
         self.timeline = Timeline()
 
@@ -401,6 +489,14 @@ class Session:
             self.events.put_nowait({"code": None, "raw": packet.hex().upper()})
             return
         code = event.get("code")
+        if code in TELEMETRY_CODES:
+            value = unpack_telemetry_value(packet)
+            if value is not None:
+                event["value"] = value
+                if code == EVENT_SCALE:
+                    self.last_scale_g = value
+                elif code == EVENT_VOLUME:
+                    self.last_water_ul = value
         if code == EVENT_SLEEPING:
             self.sleeping = True
         elif code == EVENT_AWAKE:
@@ -514,6 +610,104 @@ async def restore_mode(client, session, mode):
         print(f"切回 {mode} 模式失败：{exc}（机器可能停在 Pro 模式）")
 
 
+async def await_drawdown(session, initial_scale_g: float, *, saw_done: bool = False,
+                         noted_unknown: set | None = None, started: float = 0.0,
+                         clock=None, tracker: ScaleTracker | None = None,
+                         max_seconds: float | None = None) -> dict:
+    """停泵（40511/40512）后继续监听实时秤重（20501），直到滤杯余水滴干稳重（#27）。
+
+    退出条件（任一满足即收尾）：
+      - settled: 连续 DRAWDOWN_SETTLE_WINDOW 秒内滤波后秤读数高低差 <= DRAWDOWN_SETTLE_DELTA_G
+      - cup_removed: 秤读数连续 CUP_REMOVED_CONFIRM_SAMPLES 帧较已达峰值骤降超过 CUP_REMOVED_DROP_G
+      - wrapup: 收到 40513（机器面板按键退出）
+      - telemetry_silent: 连续 DRAWDOWN_SILENCE_TIMEOUT 秒未收到有效 20501 秤读数
+      - max_timeout: 停泵后总等待达到 max_seconds（默认 DRAWDOWN_MAX_SECONDS）
+    """
+    now_fn = clock or BREW_CLOCK
+    t0 = now_fn()
+    budget = DRAWDOWN_MAX_SECONDS if max_seconds is None else max(1.0, float(max_seconds))
+    deadline = t0 + budget
+    if tracker is None:
+        tracker = ScaleTracker(initial_scale_g)
+    pump_stop_g = round(float(tracker.current_g if tracker.current_g is not None else initial_scale_g), 1)
+    if tracker.cup_removed:
+        final_pre_lift = round(float(tracker.peak_g if tracker.peak_g is not None else pump_stop_g), 1)
+        return {
+            "pump_stop_scale_g": final_pre_lift,
+            "final_scale_g": final_pre_lift,
+            "drawdown_s": 0.0,
+            "drawdown_state": "cup_removed",
+            "saw_done": saw_done,
+        }
+
+    last_scale_at = t0
+    samples = [(t0, pump_stop_g)]
+    state = "max_timeout"
+
+    while True:
+        now_check = now_fn()
+        remaining = deadline - now_check
+        if remaining <= 0:
+            state = "max_timeout"
+            break
+        silence_left = DRAWDOWN_SILENCE_TIMEOUT - (now_check - last_scale_at)
+        if silence_left <= 0:
+            state = "telemetry_silent"
+            break
+        wait_slice = min(silence_left, max(0.01, remaining))
+        try:
+            event = await asyncio.wait_for(session.events.get(), timeout=wait_slice)
+        except asyncio.TimeoutError:
+            now_after = now_fn()
+            state = "max_timeout" if now_after >= deadline else "telemetry_silent"
+            break
+
+        now = now_fn()
+        code = event.get("code")
+        if (noted_unknown is not None and code is not None
+                and code not in KNOWN_CODES and code not in EVENT_FAULT
+                and code not in noted_unknown):
+            noted_unknown.add(code)
+            at = int(max(0.0, now - started))
+            say(f"  （{at // 60}:{at % 60:02d} 机器发来一条我不认识的消息，已记下；"
+                f"如果这时屏幕上出现了 WAIT 之类的字，请记下大概几分几秒。）")
+
+        if code == EVENT_DONE:
+            saw_done = True
+        elif code == EVENT_WRAPUP:
+            state = "wrapup"
+            break
+        elif code == EVENT_SCALE and event.get("value") is not None:
+            raw_val = float(event["value"])
+            if not math.isfinite(raw_val):
+                continue
+            last_scale_at = now
+            filtered = tracker.feed(raw_val, track_peak=True)
+            if tracker.cup_removed:
+                state = "cup_removed"
+                break
+            if tracker.drop_streak > 0 or filtered is None:
+                # 候选端杯防抖观察中：暂不把骤降帧记入稳重滑窗
+                continue
+            samples.append((now, filtered))
+            while len(samples) >= 2 and now - samples[1][0] >= DRAWDOWN_SETTLE_WINDOW:
+                samples.pop(0)
+            if now - samples[0][0] >= DRAWDOWN_SETTLE_WINDOW:
+                weights = [g for _, g in samples]
+                if max(weights) - min(weights) <= DRAWDOWN_SETTLE_DELTA_G:
+                    state = "settled"
+                    break
+
+    final_g = tracker.current_g if tracker.current_g is not None else pump_stop_g
+    return {
+        "pump_stop_scale_g": pump_stop_g,
+        "final_scale_g": round(float(final_g), 1),
+        "drawdown_s": round(max(0.0, now_fn() - t0), 1),
+        "drawdown_state": state,
+        "saw_done": saw_done,
+    }
+
+
 async def run_brew(args):
     payload = recipe_preview.load_recipe(args.recipe)
     plan = build(payload)
@@ -538,10 +732,14 @@ async def run_brew(args):
         return 2
 
     client, session = await require_linked(args)
-    started = time.monotonic()
+    started = BREW_CLOCK()
     pours_plan = payload["recipe"]["pours"]
     outcome, pours_seen = "unknown", 0
     noted_unknown = set()
+    scale_tracker = ScaleTracker()
+    last_scale_g = None
+    first_pour_at = None
+    drawdown_info = None
     try:
         async def send_confirmed(label, packet, attempts=3, required=True):
             code = struct.unpack("<H", packet[3:5])[0]
@@ -574,6 +772,9 @@ async def run_brew(args):
                     say("配方已经装进机器了，还没放水。想冲的时候跟我说「开始」。")
                     return 0
                 say("开始冲煮，手离开机器。")
+                scale_tracker.reset()
+                if hasattr(session, "last_scale_g"):
+                    session.last_scale_g = None
                 session.timeline.begin()
                 await asyncio.sleep(3)
             if args.verbose:
@@ -581,8 +782,36 @@ async def run_brew(args):
             attempts = 1 if label.startswith("execute") else 3
             await send_confirmed(label, packet, attempts=attempts)
 
+        async def finish_drawdown(saw_done: bool):
+            nonlocal last_scale_g, drawdown_info
+            if not scale_tracker.cup_removed:
+                say(f"  {pours_seen} 段水已注完（停泵时秤读数 {last_scale_g:.1f} 克），等待滤杯余水滴完…")
+            left = max(10.0, args.timeout - (BREW_CLOCK() - started))
+            max_wait = min(DRAWDOWN_MAX_SECONDS, left)
+            drawdown_info = await await_drawdown(
+                session, last_scale_g, saw_done=saw_done,
+                noted_unknown=noted_unknown, started=started,
+                tracker=scale_tracker, max_seconds=max_wait,
+            )
+            last_scale_g = drawdown_info["final_scale_g"]
+            state = drawdown_info["drawdown_state"]
+            if state == "settled":
+                say(f"  滴滤完成，秤读数稳定在 {last_scale_g:.1f} 克。")
+            elif state == "cup_removed":
+                say(f"  检测到杯子已拿开（拿开前秤读数 {last_scale_g:.1f} 克）。")
+            elif state == "telemetry_silent":
+                say(f"  秤读数暂停更新（最后读数 {last_scale_g:.1f} 克），收尾结束。")
+            elif state == "wrapup":
+                say(f"  机器面板已收尾（当前秤读数 {last_scale_g:.1f} 克）。")
+            elif state == "max_timeout":
+                say(f"  等待滴滤已满 {int(max_wait)} 秒（当前秤读数 {last_scale_g:.1f} 克），先行收尾。")
+            return "completed" if drawdown_info["saw_done"] else "completed_no_signal"
+
         say("")
-        while time.monotonic() - started < args.timeout:
+        pre_loop_scale = getattr(session, "last_scale_g", None)
+        if pre_loop_scale is not None:
+            last_scale_g = scale_tracker.feed(pre_loop_scale, track_peak=False)
+        while BREW_CLOCK() - started < args.timeout:
             try:
                 event = await asyncio.wait_for(session.events.get(), timeout=5)
             except asyncio.TimeoutError:
@@ -591,17 +820,24 @@ async def run_brew(args):
             if (code is not None and code not in KNOWN_CODES and code not in EVENT_FAULT
                     and code not in noted_unknown):
                 noted_unknown.add(code)
-                at = int(time.monotonic() - started)
+                at = int(BREW_CLOCK() - started)
                 say(f"  （{at // 60}:{at % 60:02d} 机器发来一条我不认识的消息，已记下；"
                     f"如果这时屏幕上出现了 WAIT 之类的字，请记下大概几分几秒。）")
-            if code == EVENT_POUR:
+            if code == EVENT_SCALE and event.get("value") is not None:
+                filtered = scale_tracker.feed(event["value"], track_peak=(pours_seen > 0))
+                if filtered is not None:
+                    last_scale_g = filtered
+            elif code == EVENT_POUR:
                 pours_seen += 1
+                if first_pour_at is None:
+                    first_pour_at = BREW_CLOCK()
                 seg = pours_plan[min(pours_seen - 1, len(pours_plan) - 1)]
                 say(f"  第 {pours_seen}/{len(pours_plan)} 段：{seg['volume']} 毫升，{seg['temperature']} 度")
             elif code == EVENT_NO_WATER:
                 say("  机器说没水了。接好水再叫我。")
                 outcome = "no_water"
-                write_run_log(payload, outcome, pours_seen, time.monotonic() - started, session, args.note)
+                write_run_log(payload, outcome, pours_seen, BREW_CLOCK() - started, session,
+                              args.note, final_scale_g=last_scale_g)
                 return 1
             elif code == EVENT_PAUSE:
                 say("  机器被暂停了（你在机器上按的）。")
@@ -619,21 +855,26 @@ async def run_brew(args):
                 if pours_seen >= len(pours_plan):
                     say("  水都注完了，机器收尾。")
                     outcome = "completed_no_signal"
-                else:
-                    say("  这杯被中止了。看一眼杯里有多少水，告诉我。")
-                    outcome = "stopped"
-                write_run_log(payload, outcome, pours_seen, time.monotonic() - started, session, args.note)
-                return 0 if brew_succeeded(outcome) else 1
+                    break
+                say("  这杯被中止了。看一眼杯里有多少水，告诉我。")
+                outcome = "stopped"
+                write_run_log(payload, outcome, pours_seen, BREW_CLOCK() - started, session,
+                              args.note, final_scale_g=last_scale_g)
+                return 1
             elif code in EVENT_FAULT:
                 say(f"  机器报了个问题：{EVENT_FAULT_PLAIN[code]}。先别继续，看一眼机器。")
                 outcome = "fault"
-                write_run_log(payload, outcome, pours_seen, time.monotonic() - started, session, args.note)
+                write_run_log(payload, outcome, pours_seen, BREW_CLOCK() - started, session,
+                              args.note, final_scale_g=last_scale_g)
                 return 1
             elif code in EVENT_STOPPED:
-                # 机器先报"停止"，约两秒后才报"完成"，不能据此判失败。
-                # 但"完成"这条本身也会丢——信号弱时整条通知就没了（2026-10-28 实测到一次）。
-                # 真正可靠的判据是"每一段都收到过注水事件"，那是机器主动报的。
-                done = await session.wait_for(EVENT_DONE, timeout=8)
+                # 40511 在最后一段刚泵满目标水量瞬间发出，此时滤杯内仍有余水在往下滴（#27）。
+                # 若已有实时秤读数（20501），持续监听直至秤读数稳重排空，再断连收尾；
+                # 若全程未收到秤遥测（如无秤干跑桩），退回等待 EVENT_DONE 兜底。
+                if pours_seen >= len(pours_plan) and last_scale_g is not None:
+                    outcome = await finish_drawdown(saw_done=False)
+                    break
+                done = await session.wait_for(EVENT_DONE, timeout=POST_STOP_DONE_WAIT)
                 if done is not None:
                     outcome = "completed"
                     break
@@ -643,36 +884,73 @@ async def run_brew(args):
                     break
                 say("  咖啡机提前停了。看一眼杯里还有多少水，告诉我。")
                 outcome = "stopped"
-                write_run_log(payload, outcome, pours_seen, time.monotonic() - started, session, args.note)
+                write_run_log(payload, outcome, pours_seen, BREW_CLOCK() - started, session,
+                              args.note, final_scale_g=last_scale_g)
                 return 1
             elif code == EVENT_DONE:
+                if pours_seen >= len(pours_plan) and last_scale_g is not None:
+                    await finish_drawdown(saw_done=True)
                 outcome = "completed"
                 break
 
         if brew_succeeded(outcome):
-            duration = time.monotonic() - started
+            finished_at = BREW_CLOCK()
+            duration = finished_at - started
+            draw_state = drawdown_info["drawdown_state"] if drawdown_info else None
+            extraction_s = (round(max(0.0, finished_at - first_pour_at), 1)
+                            if (first_pour_at is not None and draw_state == "settled") else None)
+            final_scale_g = drawdown_info["final_scale_g"] if drawdown_info else last_scale_g
             water = payload["recipe"]["grandWater"]
             ice = recipe_preview.ice_grams(payload)
+            retained_g = round(payload["doseGrams"] * 2)
             say("")
-            say(f"冲好了。用时 {int(duration // 60)} 分 {int(duration % 60)} 秒，{pours_seen} 段都注完了。")
+            if extraction_s is not None:
+                say(f"冲好了。总用时 {int(duration // 60)} 分 {int(duration % 60)} 秒"
+                    f"（注水+滴滤萃取 {int(extraction_s // 60)} 分 {int(extraction_s % 60)} 秒），"
+                    f"{pours_seen} 段都注完了。")
+            else:
+                say(f"冲好了。用时 {int(duration // 60)} 分 {int(duration % 60)} 秒，{pours_seen} 段都注完了。")
             if ice:
                 hot_g = round(water * CUP_WEIGHT_FACTOR)
-                say(f"杯里冰水合计大约 {expected_cup_grams(payload)} 克（约 {hot_g} 克热咖啡液 + {ice} 克冰）。")
+                if final_scale_g is not None:
+                    say(f"机器秤实测读数 {final_scale_g:.1f} 克；冰水理论合计约 {expected_cup_grams(payload)} 克"
+                        f"（投水 {water} 毫升 ≈ {hot_g} 克热水扣除粉层吸水约 {retained_g} 克 + {ice} 克冰；"
+                        f"预放冰块若在启动时自动去皮，秤读数仅计滴入的热咖啡液）。")
+                else:
+                    say(f"杯里冰水合计大约 {expected_cup_grams(payload)} 克（约 {hot_g} 克热咖啡液 + {ice} 克冰）。")
                 say("轻轻晃匀让冰块化开就能喝了，冰镇锁住了香气。")
             else:
-                say(f"杯里大约 {expected_cup_grams(payload)} 克——热水比冷水轻，不是 {water} 克，正常。")
+                if final_scale_g is not None:
+                    if draw_state == "cup_removed":
+                        say(f"拿开杯子前机器秤读数 {final_scale_g:.1f} 克"
+                            f"（投水 {water} 毫升 ≈ {expected_cup_grams(payload)} 克热水，扣除咖啡粉吸水约 {retained_g} 克）。")
+                    elif draw_state in ("telemetry_silent", "wrapup", "max_timeout"):
+                        say(f"收尾时机器秤读数 {final_scale_g:.1f} 克（尾段未走完稳重判定，端壶前看一眼滤杯是否已滴干）。")
+                    elif abs(final_scale_g) < 1.0:
+                        say(f"机器秤读数为 {final_scale_g:.1f} 克（下壶似乎未压在内置秤上；"
+                            f"投水 {water} 毫升扣除粉层吸水后杯内理论约 {max(0, expected_cup_grams(payload) - retained_g)}–{expected_cup_grams(payload)} 克）。")
+                    elif 0.50 * water <= final_scale_g <= 1.15 * water:
+                        say(f"机器秤实测读数 {final_scale_g:.1f} 克（投水 {water} 毫升 ≈ {expected_cup_grams(payload)} 克热水，"
+                            f"扣除咖啡粉吸水约 {retained_g} 克及内置秤热液偏移，属正常范围）。")
+                    else:
+                        say(f"机器秤实测读数 {final_scale_g:.1f} 克（与常规去皮净液重区间有偏差，可能是中途放杯未去皮或杯壁碰到了机身）。")
+                else:
+                    say(f"杯里大约 {expected_cup_grams(payload)} 克——热水比冷水轻，不是 {water} 克，正常。")
                 say("先别急着喝，烫。凉一点之后花香会更清楚。")
             say("")
-            if outcome == "completed_no_signal":
+            if outcome == "completed_no_signal" and not drawdown_info:
                 say(f"（机器最后那条完成通知没送到，但 {pours_seen} 段都注完了，这杯不受影响。）")
             say("喝着偏酸、偏苦、又酸又苦，还是太淡？说一句就行，下一杯我只改一个地方。")
-            write_run_log(payload, outcome, pours_seen, duration, session, args.note)
+            write_run_log(payload, outcome, pours_seen, duration, session, args.note,
+                          extraction_s=extraction_s, final_scale_g=final_scale_g,
+                          drawdown_info=drawdown_info)
             return 0
 
         say("")
         say("等太久，没等到机器说完成。看一眼机器屏幕和杯里有多少水，把看到的告诉我。")
         outcome = "timeout"
-        write_run_log(payload, outcome, pours_seen, time.monotonic() - started, session, args.note)
+        write_run_log(payload, outcome, pours_seen, BREW_CLOCK() - started, session,
+                      args.note, final_scale_g=last_scale_g)
         return 1
     finally:
         if args.start and session.initial_mode:
