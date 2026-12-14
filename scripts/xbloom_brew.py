@@ -56,7 +56,7 @@ FRAME_GAP = 0.4          # 帧间最小间隔，机器需要喘息
 SETTLE_AFTER_SESSION = 2.0
 
 EVENT_INFO = 40521       # 机器信息（序列号 / 固件 / 单位 / 模式）
-EVENT_DONE = 40512       # RD_ENJOY：机器自己说冲完了（固件 V12.0D.400 实测不发，#6）
+EVENT_DONE = 40512       # RD_ENJOY：尾段滴滤排空、内置秤稳重约 2.5s 后触发（2026-12-14 实测确认，#6 #29）
 EVENT_STOPPED = {40511, 40519}
 EVENT_NO_WATER = 40522
 EVENT_FAULT = {8203: "磨盘位置异常", 8204: "投粉或水量异常"}
@@ -103,7 +103,8 @@ TELEMETRY_CODES = {EVENT_SCALE: "秤读数", EVENT_VOLUME: "累计水量"}
 # 40511 在水泵刚泵满目标水量瞬间即触发，此时滤杯内仍有 50–100 g 水正在往下滴。
 BREW_CLOCK = time.monotonic
 POST_STOP_DONE_WAIT = 8.0        # 无秤遥测时等待 40512 的兜底秒数
-DRAWDOWN_SETTLE_WINDOW = 6.0     # 连续多少秒秤增重不超过阈值，判为尾段水滴干
+DONE_SETTLE_CHECK_WINDOW = 2.0   # 收到 40512 时校验最近秤重已平稳的最短观察窗（秒，#29）
+DRAWDOWN_SETTLE_WINDOW = 6.0     # 未收到 40512 时，连续多少秒秤增重不超过阈值判为滴干
 DRAWDOWN_SETTLE_DELTA_G = 0.3    # 稳重滑窗内允许的最大波动/增重（克，兼容 ±0.1g 秤抖动）
 DRAWDOWN_SILENCE_TIMEOUT = 8.0   # 停泵后若秤读数连续中断满此秒数，按静默收尾
 DRAWDOWN_MAX_SECONDS = 90.0      # 停泵后最多盯多久滴滤（细粉严重糊底时的兜底上限）
@@ -674,6 +675,11 @@ async def await_drawdown(session, initial_scale_g: float, *, saw_done: bool = Fa
 
         if code == EVENT_DONE:
             saw_done = True
+            recent = [g for ts, g in samples if now - ts <= max(DONE_SETTLE_CHECK_WINDOW, 3.0)]
+            if (now - t0 >= DONE_SETTLE_CHECK_WINDOW and len(recent) >= 2
+                    and max(recent) - min(recent) <= DRAWDOWN_SETTLE_DELTA_G):
+                state = "settled"
+                break
         elif code == EVENT_WRAPUP:
             state = "wrapup"
             break

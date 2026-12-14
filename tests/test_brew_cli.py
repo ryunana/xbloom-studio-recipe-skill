@@ -929,6 +929,72 @@ class DrawdownScaleTests(unittest.TestCase):
         self.assertIn("未压在内置秤上", narration)
         self.assertNotIn("属正常范围", narration)
 
+    def test_40512_after_scale_stabilizes_finishes_immediately_without_extra_lag(self):
+        """复现 2026-12-14 真机突破（#6 #29）：停泵 61.4s 后秤稳在 197.2g、固件发 40512 时立即按 settled 收尾。"""
+        import asyncio
+        import types
+
+        clock = {"now": 137.0}
+        items = [
+            (138.2, {"code": 20501, "value": 137.2}),
+            (160.6, {"code": 20501, "value": 169.2}),
+            (185.2, {"code": 20501, "value": 193.2}),
+            (194.8, {"code": 20501, "value": 196.9}),
+            (195.8, {"code": 20501, "value": 197.2}),
+            (196.9, {"code": 20501, "value": 197.2}),
+            (198.0, {"code": 20501, "value": 197.2}),
+            (198.4, {"code": 40512}),
+            # 若未即时退出才会读到下面这帧 202.2s
+            (202.2, {"code": 20501, "value": 197.2}),
+        ]
+
+        class TimedQueue:
+            async def get(self):
+                t, ev = items.pop(0)
+                clock["now"] = t
+                return ev
+
+        session = types.SimpleNamespace(events=TimedQueue())
+        info = asyncio.run(brew.await_drawdown(
+            session, 133.3, clock=lambda: clock["now"]
+        ))
+        self.assertTrue(info["saw_done"])
+        self.assertEqual(info["drawdown_state"], "settled")
+        self.assertEqual(info["final_scale_g"], 197.2)
+        self.assertEqual(info["drawdown_s"], 61.4)
+
+    def test_early_40512_while_still_dripping_keeps_waiting_for_scale_plateau(self):
+        """若某固件在停泵后 1.5s 水仍在快滴时提前发 40512，应记下 saw_done 并继续等到真滴完稳重。"""
+        import asyncio
+        import types
+
+        clock = {"now": 100.0}
+        items = [
+            (101.0, {"code": 20501, "value": 141.0}),
+            (101.5, {"code": 40512}),                   # 仍在快速增加，不能提前截断
+            (105.0, {"code": 20501, "value": 175.0}),
+            (110.0, {"code": 20501, "value": 196.0}),
+            (111.0, {"code": 20501, "value": 196.0}),
+            (113.0, {"code": 20501, "value": 196.1}),
+            (115.0, {"code": 20501, "value": 196.0}),
+            (117.2, {"code": 20501, "value": 196.0}),
+        ]
+
+        class TimedQueue:
+            async def get(self):
+                t, ev = items.pop(0)
+                clock["now"] = t
+                return ev
+
+        session = types.SimpleNamespace(events=TimedQueue())
+        info = asyncio.run(brew.await_drawdown(
+            session, 138.0, clock=lambda: clock["now"]
+        ))
+        self.assertTrue(info["saw_done"])
+        self.assertEqual(info["drawdown_state"], "settled")
+        self.assertEqual(info["final_scale_g"], 196.0)
+        self.assertEqual(info["drawdown_s"], 17.2)
+
     def test_scale_silence_does_not_hang_when_volume_heartbeats_continue(self):
         """即使 40523 水量帧继续推，只要 20501 秤读数中断满静默阈值就按 telemetry_silent 收尾。"""
         import asyncio
