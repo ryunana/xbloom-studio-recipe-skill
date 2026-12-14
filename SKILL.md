@@ -3,7 +3,7 @@ name: xbloom-studio-recipe
 description: Generate device-constrained xBloom Studio App recipes (hot or flash-brew iced) from coffee-bean parameters, with C40 conversion, roast-age degassing, RO-water compensation and five-symptom one-variable troubleshooting; then load and brew the reviewed recipe on a real machine over local Bluetooth.
 license: MIT
 metadata:
-  version: 1.4.8
+  version: 1.4.9
   author: chengway.wang
   platforms: [macos, linux, windows]
   tags: [coffee, xbloom, xbloom-studio, brewing, recipe, pourover, iced-coffee, bluetooth]
@@ -174,18 +174,18 @@ Rules that are not negotiable, each backed by a capture or the firmware:
 - The recipe blob's last byte is the brew ratio ×10, not total water.
 - A refused command answers with its own code, exactly like an accepted one.
   Decode the 3-byte refusal bitfield before claiming success.
-- `40512` (RD_ENJOY) is the clearest "brew finished" signal, but it can be lost — a
-  whole notification disappears when the link is weak, and then nothing arrives after
-  the stop ack. On firmware V12.0D.400 it is not merely lossy: three mapped brews
-  ended with `40511` and no `40512` at all, so the machine may simply never send it
-  (#6). Moreover, `40511` fires the instant the water pump finishes dispensing
-  `grandWater` — while 50–100 g of liquid is still draining through the dripper (#27).
-  When live scale telemetry (`20501`) is active, `xbloom_brew.py brew --start` keeps
-  listening past `40511` until the scale reading settles (`<= 0.3 g` spread across a
-  `6 s` window, or early cup removal / timeout) before disconnecting, so both duration
-  and final cup weight reflect full drawdown. The reliable completion evidence is
-  **every pour stage having been reported** plus pump stop / drawdown settlement:
-  never tell the person it failed when the water already went through.
+- `40511` vs `40512` (`RD_ENJOY`), verified end-to-end on firmware V12.0D.400
+  (2026-12-14, #6, #27, #29): `40511` fires the instant the water pump finishes
+  dispensing `grandWater` — while 50–100 g of coffee is still draining through the
+  dripper — whereas `40512` (`RD_ENJOY`) fires **after tail drawdown finishes** and the
+  built-in scale (`20501`) stabilizes for ~2.5 seconds (e.g. `61.4 s` after `40511` on
+  a 15 g / 240 ml Omni brew; earlier 8-second post-`40511` disconnects and zero-coffee
+  water runs missed `40512` for that reason). When live scale telemetry (`20501`) is
+  active, `xbloom_brew.py brew --start` keeps listening past `40511` until `40512`
+  arrives on a settled scale (or the `6 s` `<= 0.3 g` scale plateau / early cup removal
+  / timeout fallback triggers if `40512` is lost over weak BLE). Always treat "all pour
+  stages seen plus pump stop / drawdown settlement" as a finished cup — never tell the
+  person it failed when the water already went through.
 - Machine-state codes, mapped on hardware 2026-11-09 (#17) and 30fps video 2026-12-03 (#25): `9010`/`9011` = the
   person pressed pause/resume on the machine; `40515`→`40516` = the machine entered and
   exited `WAIT` on its own (`40515` switches the screen readout to `WAIT` and stops the
