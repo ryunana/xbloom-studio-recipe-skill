@@ -995,6 +995,138 @@ class DrawdownScaleTests(unittest.TestCase):
         self.assertEqual(info["final_scale_g"], 196.0)
         self.assertEqual(info["drawdown_s"], 17.2)
 
+    def test_mid_brew_no_water_stays_connected_guides_right_button_and_completes_after_resume(self):
+        """复现 2026-12-15 真机缺水续冲（#31）：中途 40522 不断连，提示挂起页点右侧按钮，续冲后正常完杯。"""
+        import asyncio
+        import tempfile
+        import types
+        from unittest.mock import AsyncMock, patch
+
+        scripted = [
+            (28.0, {"code": 40510}),
+            (58.0, {"code": 40510}),
+            (93.0, {"code": 40510}),
+            (125.6, {"code": 40523, "value": 127875.0}),
+            (125.7, {"code": 20501, "value": 92.0}),
+            (125.8, {"code": 40515}),
+            (126.1, {"code": 40522}),                    # 缺水暂停
+            # 用户补水并在挂起任务页点右侧按钮恢复出水
+            (195.0, {"code": 9011}),
+            (195.1, {"code": 40516}),
+            (215.0, {"code": 40510}),                    # 第 4 段继续走完
+            (236.0, {"code": 40523, "value": 240000.0}),
+            (236.1, {"code": 20501, "value": 196.7}),
+            (236.2, {"code": 40511}),
+            (280.0, {"code": 20501, "value": 223.0}),
+            (281.5, {"code": 20501, "value": 223.0}),
+            (282.8, {"code": 20501, "value": 223.0}),
+            (283.2, {"code": 40512}),
+        ]
+        clock = {"now": 0.0}
+
+        class TimedQueue:
+            async def get(self):
+                t, ev = scripted.pop(0)
+                clock["now"] = t
+                return ev
+
+        class FakeClient:
+            async def write_gatt_char(self, *_a, **_kw):
+                return None
+
+            async def disconnect(self):
+                return None
+
+        class FakeSession:
+            info = {"serial": "J15TEST", "firmware": "V12.0D.400", "mode": "Pro"}
+            initial_mode = "Pro"
+            last_scale_g = None
+            timeline = brew.Timeline(clock=lambda: clock["now"])
+
+            def __init__(self):
+                self.events = TimedQueue()
+
+            async def wait_for(self, code, timeout=3, allow_refusal=False):
+                return {"code": code, "status": "ack"}
+
+        with tempfile.TemporaryDirectory() as temp:
+            os.environ["XBLOOM_RUNS_DIR"] = temp
+            self.addCleanup(os.environ.pop, "XBLOOM_RUNS_DIR", None)
+            args = types.SimpleNamespace(
+                recipe=str(EXAMPLE), load=False, start=True, timeout=200.0,
+                note=None, verbose=False, experimental_ok=False, force=True,
+                address=None, name=None, scan_timeout=1.0,
+            )
+            out = io.StringIO()
+            with patch.object(brew, "require_linked",
+                              AsyncMock(return_value=(FakeClient(), FakeSession()))), \
+                 patch.object(brew, "BREW_CLOCK", lambda: clock["now"]), \
+                 patch.object(brew, "FRAME_GAP", 0.0), \
+                 patch.object(brew, "SETTLE_AFTER_SESSION", 0.0), \
+                 patch("asyncio.sleep", AsyncMock(return_value=None)), \
+                 contextlib.redirect_stdout(out):
+                code = asyncio.run(brew.run_brew(args))
+            record = json.loads(next(Path(temp).glob("*.json")).read_text())
+
+        narration = out.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn("已出水 127.9 毫升", narration)
+        self.assertIn("右侧按钮", narration)
+        self.assertIn("别重发配方", narration)
+        self.assertEqual(record["outcome"], "completed")
+        self.assertEqual(record["final_scale_g"], 223.0)
+
+    def test_mid_brew_no_water_without_resume_records_no_water_on_timeout(self):
+        """缺水后若用户一直未补水恢复，超时后仍记录 outcome=no_water 并返回非 0。"""
+        import asyncio
+        import tempfile
+        import types
+        from unittest.mock import AsyncMock, patch
+
+        class FakeClient:
+            async def write_gatt_char(self, *_a, **_kw):
+                return None
+
+            async def disconnect(self):
+                return None
+
+        class FakeSession:
+            info = {"serial": "J15TEST", "firmware": "V12.0D.400", "mode": "Pro"}
+            initial_mode = "Pro"
+            last_scale_g = None
+            timeline = brew.Timeline()
+
+            def __init__(self):
+                self.events = asyncio.Queue()
+                self.events.put_nowait({"code": 40510})
+                self.events.put_nowait({"code": 40522})
+
+            async def wait_for(self, code, timeout=3, allow_refusal=False):
+                return {"code": code, "status": "ack"}
+
+        with tempfile.TemporaryDirectory() as temp:
+            os.environ["XBLOOM_RUNS_DIR"] = temp
+            self.addCleanup(os.environ.pop, "XBLOOM_RUNS_DIR", None)
+            args = types.SimpleNamespace(
+                recipe=str(EXAMPLE), load=False, start=True, timeout=0.03,
+                note=None, verbose=False, experimental_ok=False, force=True,
+                address=None, name=None, scan_timeout=1.0,
+            )
+            out = io.StringIO()
+            with patch.object(brew, "require_linked",
+                              AsyncMock(return_value=(FakeClient(), FakeSession()))), \
+                 patch.object(brew, "NO_WATER_RESUME_GRACE", 0.02), \
+                 patch.object(brew, "FRAME_GAP", 0.0), \
+                 patch.object(brew, "SETTLE_AFTER_SESSION", 0.0), \
+                 patch("asyncio.sleep", AsyncMock(return_value=None)), \
+                 contextlib.redirect_stdout(out):
+                code = asyncio.run(brew.run_brew(args))
+            record = json.loads(next(Path(temp).glob("*.json")).read_text())
+
+        self.assertEqual(code, 1)
+        self.assertEqual(record["outcome"], "no_water")
+        self.assertIn("右侧按钮", out.getvalue())
+
     def test_scale_silence_does_not_hang_when_volume_heartbeats_continue(self):
         """即使 40523 水量帧继续推，只要 20501 秤读数中断满静默阈值就按 telemetry_silent 收尾。"""
         import asyncio

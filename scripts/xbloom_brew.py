@@ -108,6 +108,7 @@ DRAWDOWN_SETTLE_WINDOW = 6.0     # 未收到 40512 时，连续多少秒秤增�
 DRAWDOWN_SETTLE_DELTA_G = 0.3    # 稳重滑窗内允许的最大波动/增重（克，兼容 ±0.1g 秤抖动）
 DRAWDOWN_SILENCE_TIMEOUT = 8.0   # 停泵后若秤读数连续中断满此秒数，按静默收尾
 DRAWDOWN_MAX_SECONDS = 90.0      # 停泵后最多盯多久滴滤（细粉严重糊底时的兜底上限）
+NO_WATER_RESUME_GRACE = 300.0    # 冲煮中途缺水（40522）时额外给用户的补水+面板恢复宽限秒数（#31）
 CUP_REMOVED_DROP_G = 15.0        # 秤读数较峰值骤降超过此值，视为候选端杯
 CUP_REMOVED_CONFIRM_SAMPLES = 3  # 连续多少帧骤降才确认端杯（过滤单帧负毛刺）
 
@@ -744,6 +745,10 @@ async def run_brew(args):
     noted_unknown = set()
     scale_tracker = ScaleTracker()
     last_scale_g = None
+    last_water_ul = None
+    waiting_for_water = False
+    no_water_announced = False
+    water_baseline_ul = None
     first_pour_at = None
     drawdown_info = None
     try:
@@ -792,7 +797,7 @@ async def run_brew(args):
             nonlocal last_scale_g, drawdown_info
             if not scale_tracker.cup_removed:
                 say(f"  {pours_seen} 段水已注完（停泵时秤读数 {last_scale_g:.1f} 克），等待滤杯余水滴完…")
-            left = max(10.0, args.timeout - (BREW_CLOCK() - started))
+            left = max(10.0, brew_deadline - BREW_CLOCK())
             max_wait = min(DRAWDOWN_MAX_SECONDS, left)
             drawdown_info = await await_drawdown(
                 session, last_scale_g, saw_done=saw_done,
@@ -814,12 +819,14 @@ async def run_brew(args):
             return "completed" if drawdown_info["saw_done"] else "completed_no_signal"
 
         say("")
+        brew_deadline = started + args.timeout
         pre_loop_scale = getattr(session, "last_scale_g", None)
         if pre_loop_scale is not None:
             last_scale_g = scale_tracker.feed(pre_loop_scale, track_peak=False)
-        while BREW_CLOCK() - started < args.timeout:
+        while BREW_CLOCK() < brew_deadline:
+            poll_slice = min(5.0, max(0.01, brew_deadline - BREW_CLOCK()))
             try:
-                event = await asyncio.wait_for(session.events.get(), timeout=5)
+                event = await asyncio.wait_for(session.events.get(), timeout=poll_slice)
             except asyncio.TimeoutError:
                 continue
             code = event.get("code")
@@ -833,25 +840,39 @@ async def run_brew(args):
                 filtered = scale_tracker.feed(event["value"], track_peak=(pours_seen > 0))
                 if filtered is not None:
                     last_scale_g = filtered
+            elif code == EVENT_VOLUME and event.get("value") is not None:
+                last_water_ul = float(event["value"])
+                if (waiting_for_water and water_baseline_ul is not None
+                        and last_water_ul > water_baseline_ul + 500.0):
+                    waiting_for_water = False
+                    say("  检测到机器已恢复出水，继续跟踪剩余冲煮…")
             elif code == EVENT_POUR:
+                waiting_for_water = False
                 pours_seen += 1
                 if first_pour_at is None:
                     first_pour_at = BREW_CLOCK()
                 seg = pours_plan[min(pours_seen - 1, len(pours_plan) - 1)]
                 say(f"  第 {pours_seen}/{len(pours_plan)} 段：{seg['volume']} 毫升，{seg['temperature']} 度")
             elif code == EVENT_NO_WATER:
-                say("  机器说没水了。接好水再叫我。")
-                outcome = "no_water"
-                write_run_log(payload, outcome, pours_seen, BREW_CLOCK() - started, session,
-                              args.note, final_scale_g=last_scale_g)
-                return 1
+                if not waiting_for_water:
+                    waiting_for_water = True
+                    water_baseline_ul = last_water_ul
+                    if not no_water_announced:
+                        no_water_announced = True
+                        brew_deadline = max(brew_deadline, BREW_CLOCK() + NO_WATER_RESUME_GRACE)
+                    dispensed_note = (f"（已出水 {last_water_ul / 1000.0:.1f} 毫升）"
+                                      if last_water_ul is not None else "")
+                    say(f"  机器提示缺水已暂停{dispensed_note}。补好水后：按一下消掉提示，"
+                        f"在挂起的旧任务页面点击「右侧按钮」就能继续出水（别重发配方，我不断连等你续冲完）。")
             elif code == EVENT_PAUSE:
                 say("  机器被暂停了（你在机器上按的）。")
             elif code == EVENT_RESUME:
+                waiting_for_water = False
                 say("  机器继续了。")
             elif code == EVENT_HELD:
                 say("  机器挂起了——屏幕上如果显示 WAIT，就是现在。")
             elif code == EVENT_RELEASED:
+                waiting_for_water = False
                 say("  机器恢复出水了。")
             elif code == EVENT_IDLING:
                 say("  机器报空转——看一眼屏幕，多半是 +BEANS 这类提示。处理好它会自己继续。")
@@ -951,6 +972,14 @@ async def run_brew(args):
                           extraction_s=extraction_s, final_scale_g=final_scale_g,
                           drawdown_info=drawdown_info)
             return 0
+
+        if waiting_for_water:
+            say("")
+            say("等待补水超时，本次监听先结束。若机器仍停在挂起任务页，补好水后在面板点右侧按钮仍可继续冲完。")
+            outcome = "no_water"
+            write_run_log(payload, outcome, pours_seen, BREW_CLOCK() - started, session,
+                          args.note, final_scale_g=last_scale_g)
+            return 1
 
         say("")
         say("等太久，没等到机器说完成。看一眼机器屏幕和杯里有多少水，把看到的告诉我。")

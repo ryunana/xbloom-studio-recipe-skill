@@ -3,7 +3,7 @@ name: xbloom-studio-recipe
 description: Generate device-constrained xBloom Studio App recipes (hot or flash-brew iced) from coffee-bean parameters, with C40 conversion, roast-age degassing, RO-water compensation and five-symptom one-variable troubleshooting; then load and brew the reviewed recipe on a real machine over local Bluetooth.
 license: MIT
 metadata:
-  version: 1.4.9
+  version: 1.4.10
   author: chengway.wang
   platforms: [macos, linux, windows]
   tags: [coffee, xbloom, xbloom-studio, brewing, recipe, pourover, iced-coffee, bluetooth]
@@ -193,7 +193,12 @@ Rules that are not negotiable, each backed by a capture or the firmware:
   `40529` fires mid-`WAIT` once that delta drops back across `theMax` or a vessel touches
   the scale while the screen stays on `WAIT`; `40516` restores the volume readout and
   resumes pouring); `40517` = idling alert (`+BEANS`);
-  `40522` = `+WATER`; `40513` = wrap-up after an aborted-from-pause brew or when the
+  `40522` = `+WATER` (mid-brew water shortage freezes `40523` at the exact µL dispensed and
+  holds the active brew task in memory: after refilling/reconnecting water, pressing once
+  dismisses the `+WATER` alert back to the suspended task page, and **clicking the
+  right-hand button on that page resumes pouring** the exact remaining ml to `grandWater` —
+  do not resend `brew --start` or it will either fail `8102` while suspended or re-grind
+  from scratch, #31); `40513` = wrap-up after an aborted-from-pause brew or when the
   done screen is dismissed by button (removing the cup does not emit it). A `40513`
   while a brew is still being awaited means the brew was aborted — stop waiting.
   Panel/scale codes (#19): `9002` = enter scale mode, `9008` = exit to home,
